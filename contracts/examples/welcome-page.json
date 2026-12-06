@@ -30,7 +30,7 @@
     "id": "page_root",
     "component": "Page",
     "props": {
-      "background": "#fbfaf7"
+      "background": "#ffffff"
     },
     "style": {
       "minHeight": "100%"
@@ -60,12 +60,12 @@
                 "id": "header_eyebrow",
                 "component": "Text",
                 "props": {
-                  "text": "PAGEFORGE / AGENT WORKBENCH",
+                  "text": "PageForge / 页面生成工作台",
                   "variant": "caption"
                 },
                 "style": {
-                  "color": "#9c4d2d",
-                  "letterSpacing": "0.14em"
+                  "color": "#2e59e5",
+                  "letterSpacing": "0.02em"
                 },
                 "children": []
               },

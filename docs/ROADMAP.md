@@ -1,34 +1,39 @@
 # PageForge Agent Delivery Plan
 
-## Product boundary
+## 产品边界
 
-The first release targets Vue 3 and one project-level framework. The agent operates on a framework-neutral page IR and a separate behavior model. Raw generated Vue code is an output and escape hatch, not the primary editing source.
+首个版本面向 Vue 3 和单一的、项目级框架。Agent 在一个框架无关的页面 IR（中间表示）和独立的行为模型上操作。生成的原始 Vue 代码是输出和逃生通道（escape hatch），而非主要的编辑来源。
 
-The first release deliberately excludes React support, real-time collaboration, arbitrary npm packages, and bidirectional source-code/AST editing.
+首个版本有意不支持 React、实时协作、任意 npm 包，以及双向的源码/AST 编辑。
 
-## Architecture decisions
+## 架构决策
 
-1. The page document is the canonical editing model.
-2. Components expose manifests with props, events, slots, and child constraints.
-3. Agent changes use validated patches instead of regenerating whole pages.
-4. Visual editing and agent editing write to the same semantic model.
-5. Behavior is declarative for common cases and uses an isolated code escape hatch for advanced cases.
-6. A single LangGraph workflow owns orchestration. Multi-agent collaboration is deferred until a measured subproblem justifies it.
+页面文档是权威的编辑模型。
+
+组件暴露清单（manifest），其中包含 props、events、slots 和子节点约束。
+
+Agent 的变更使用经过校验的补丁（patch），而不是重新生成整个页面。
+
+可视化编辑和 Agent 编辑写入同一个语义模型。
+
+行为在常见场景下是声明式的，并对高级场景使用隔离的代码逃生通道。
+
+由单个 LangGraph 工作流负责编排。多 Agent 协作推迟到出现可度量的子问题、且该子问题足以证明其必要性时再引入。
 
 ## Milestones
 
-### M0: Contracts and renderer — complete
+### M0：契约与渲染器 —— 已完成
 
-- [x] Shared component manifests.
-- [x] Page, behavior, condition, and repeat contracts.
-- [x] Recursive Vue renderer.
-- [x] Example page consumed by frontend and backend.
-- [x] FastAPI component and validation APIs.
-- [x] Backend tests and frontend build verification.
+- [x] 共享组件清单。
+- [x] 页面、行为、条件和重复契约。
+- [x] 递归 Vue 渲染器。
+- [x] 前端和后端共同消费的示例页面。
+- [x] FastAPI 组件与校验 API。
+- [x] 后端测试和前端构建验证。
 
-Acceptance: the sample page renders from JSON and invalid pages are rejected with node-level errors.
+验收：示例页面能从 JSON 渲染，且非法页面会被拒绝并给出节点级错误。
 
-### M1: Visual editor
+### M1: 可视化编辑器
 
 - [ ] Catalog, canvas, and inspector shell.
 - [ ] Insert, move, nest, duplicate, and delete nodes.
@@ -82,11 +87,10 @@ Acceptance: an exported project builds and runs; generated custom components can
 
 Acceptance: memory improves repeat-task success without overriding current constraints, and the golden set can detect regressions.
 
-### M7: Optional multi-agent review
-
-- [ ] Custom-component generation subgraph.
-- [ ] Screenshot-based visual reviewer.
-- [ ] Measure quality, latency, and cost against the single-agent baseline.
+### M7: 可选的多 Agent 评审
+- [ ] 自定义组件生成子图。
+- [ ] 基于截图的视觉评审器。
+- [ ] 对照单 Agent 基线，度量质量、延迟和成本。
 
 Entry condition: deterministic validation and the single-graph workflow are already stable.
 

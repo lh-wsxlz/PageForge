@@ -14,6 +14,7 @@ app = FastAPI(
     version="0.1.0",
     description="Structured page generation and validation API.",
 )
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"],

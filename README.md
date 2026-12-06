@@ -24,12 +24,20 @@ docs/               Architecture and delivery plan
 
 ## Run locally
 
-Backend:
+Create the backend environment with Miniconda:
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -e ".\backend[dev]"
+conda create --name pageforge python=3.12 --yes
+conda activate pageforge
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m pip install --editable ".\backend"
+```
+
+Start the backend:
+
+```powershell
+conda activate pageforge
 uvicorn app.main:app --reload --app-dir backend
 ```
 
@@ -46,10 +54,10 @@ Open `http://localhost:5173`. The API runs at `http://localhost:8000`.
 ## Verify
 
 ```powershell
-cd backend
-python -m pytest
+conda activate pageforge
+python -m pytest backend
 
-cd ..\frontend
+cd frontend
 npm run build
 ```
 
