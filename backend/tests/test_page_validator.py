@@ -46,3 +46,15 @@ def test_unsupported_component_event_is_rejected() -> None:
     assert not result.valid
     assert any(issue.code == "unsupported_event" for issue in result.issues)
 
+
+def test_invalid_binding_property_is_rejected() -> None:
+    page = load_page()
+    page.behaviors.bindings["search_input.columns"] = "$state.query"
+
+    result = PageValidator().validate(page)
+
+    assert not result.valid
+    assert any(
+        issue.code == "unsupported_binding_prop" for issue in result.issues
+    )
+

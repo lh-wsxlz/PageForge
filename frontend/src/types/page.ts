@@ -17,6 +17,7 @@ export interface ComponentNode {
   style?: Record<string, string | number>;
   when?: ConditionSpec;
   repeat?: RepeatSpec;
+  transition?: "fade" | "slide" | "scale";
   children: ComponentNode[];
 }
 
@@ -34,6 +35,7 @@ export interface ActionSpec {
 }
 
 export interface BehaviorSpec {
+  bindings?: Record<string, string>;
   events: Record<string, ActionSpec[]>;
 }
 

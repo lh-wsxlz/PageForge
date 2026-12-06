@@ -38,6 +38,7 @@ class ComponentNode(ContractModel):
     style: dict[str, Any] = Field(default_factory=dict)
     when: ConditionSpec | None = None
     repeat: RepeatSpec | None = None
+    transition: str | None = None
     children: list[ComponentNode] = Field(default_factory=list)
 
 
@@ -56,6 +57,7 @@ class ActionSpec(ContractModel):
 
 
 class BehaviorSpec(ContractModel):
+    bindings: dict[str, str] = Field(default_factory=dict)
     events: dict[str, list[ActionSpec]] = Field(default_factory=dict)
 
 

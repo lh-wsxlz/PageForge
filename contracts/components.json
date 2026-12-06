@@ -137,6 +137,12 @@
           "type": "select",
           "default": "primary",
           "options": ["primary", "secondary", "ghost"]
+        },
+        {
+          "name": "disabled",
+          "label": "禁用",
+          "type": "boolean",
+          "default": false
         }
       ]
     },

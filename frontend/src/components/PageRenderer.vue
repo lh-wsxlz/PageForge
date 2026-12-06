@@ -1,14 +1,24 @@
 <script setup lang="ts">
-import type { ComponentNode } from "@/types/page";
+import { computed } from "vue";
+
 import type { DropPosition } from "@/editor/pageOperations";
+import type {
+  PageRuntimeApi,
+  RuntimeScope,
+} from "@/runtime/usePageRuntime";
+import type { ComponentNode } from "@/types/page";
 
 import NodeView from "./NodeView.vue";
 
-defineProps<{
+const props = defineProps<{
   nodes: ComponentNode[];
   selectedId?: string;
   draggingNodeId?: string;
   dropTarget?: { nodeId: string; position: DropPosition } | null;
+  runtime?: PageRuntimeApi;
+  interactive?: boolean;
+  editable?: boolean;
+  scope?: RuntimeScope;
 }>();
 
 const emit = defineEmits<{
@@ -18,7 +28,36 @@ const emit = defineEmits<{
   drop: [event: DragEvent, nodeId: string];
   dragEnd: [];
   contextMenu: [event: MouseEvent, nodeId: string];
+  runtimeEvent: [
+    nodeId: string,
+    eventName: string,
+    payload: unknown,
+    scope?: RuntimeScope,
+  ];
 }>();
+
+const renderItems = computed(() => {
+  const baseScope = props.scope ?? {};
+  return props.nodes.flatMap((node) => {
+    if (
+      props.interactive &&
+      props.runtime &&
+      !props.runtime.isVisible(node, baseScope)
+    ) {
+      return [];
+    }
+
+    const scopes =
+      props.interactive && props.runtime
+        ? props.runtime.repeatScopes(node, baseScope)
+        : [baseScope];
+    return scopes.map((scope, index) => ({
+      node,
+      scope,
+      key: `${node.id}-${index}`,
+    }));
+  });
+});
 
 function forwardDragStart(event: DragEvent, nodeId: string): void {
   emit("dragStart", event, nodeId);
@@ -35,37 +74,56 @@ function forwardDrop(event: DragEvent, nodeId: string): void {
 function forwardContextMenu(event: MouseEvent, nodeId: string): void {
   emit("contextMenu", event, nodeId);
 }
+
+function forwardRuntimeEvent(
+  nodeId: string,
+  eventName: string,
+  payload: unknown,
+  scope?: RuntimeScope,
+): void {
+  emit("runtimeEvent", nodeId, eventName, payload, scope);
+}
 </script>
 
 <template>
   <NodeView
-    v-for="node in nodes"
-    :key="node.id"
-    :node="node"
-    :selected="node.id === selectedId"
-    :dragging="node.id === draggingNodeId"
+    v-for="item in renderItems"
+    :key="item.key"
+    :node="item.node"
+    :selected="editable === true && item.node.id === selectedId"
+    :dragging="item.node.id === draggingNodeId"
     :drop-position="
-      dropTarget?.nodeId === node.id ? dropTarget.position : null
+      dropTarget?.nodeId === item.node.id ? dropTarget.position : null
     "
+    :runtime="runtime"
+    :scope="item.scope"
+    :interactive="interactive"
+    :editable="editable"
     @select="emit('select', $event)"
     @drag-start="forwardDragStart"
     @drag-over="forwardDragOver"
     @drop="forwardDrop"
     @drag-end="emit('dragEnd')"
     @context-menu="forwardContextMenu"
+    @runtime-event="forwardRuntimeEvent"
   >
     <PageRenderer
-      v-if="node.children.length"
-      :nodes="node.children"
+      v-if="item.node.children.length"
+      :nodes="item.node.children"
       :selected-id="selectedId"
       :dragging-node-id="draggingNodeId"
       :drop-target="dropTarget"
+      :runtime="runtime"
+      :interactive="interactive"
+      :editable="editable"
+      :scope="item.scope"
       @select="emit('select', $event)"
       @drag-start="forwardDragStart"
       @drag-over="forwardDragOver"
       @drop="forwardDrop"
       @drag-end="emit('dragEnd')"
       @context-menu="forwardContextMenu"
+      @runtime-event="forwardRuntimeEvent"
     />
   </NodeView>
 </template>

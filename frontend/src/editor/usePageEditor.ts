@@ -22,8 +22,8 @@ import {
   type DropPosition,
 } from "./pageOperations";
 
-const PAGE_STORAGE_KEY = "pageforge.page.v1";
-const SNAPSHOT_STORAGE_KEY = "pageforge.snapshots.v1";
+const PAGE_STORAGE_KEY = "pageforge.page.v2";
+const SNAPSHOT_STORAGE_KEY = "pageforge.snapshots.v2";
 const HISTORY_LIMIT = 50;
 const SNAPSHOT_LIMIT = 12;
 

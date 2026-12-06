@@ -31,7 +31,7 @@ class PageValidator:
                 ValidationIssue(
                     code="unsupported_target",
                     path="target",
-                    message="Only the vue3 target is supported in M0.",
+                    message="Only the vue3 target is supported.",
                 )
             )
 
@@ -73,6 +73,49 @@ class PageValidator:
                         code="children_not_allowed",
                         path=f"{path}.children",
                         message=f"Component '{node.component}' does not accept children.",
+                    )
+                )
+
+        for binding_key in page.behaviors.bindings:
+            node_id, separator, prop_name = binding_key.partition(".")
+            path = f"behaviors.bindings['{binding_key}']"
+            if not separator or not node_id or not prop_name:
+                issues.append(
+                    ValidationIssue(
+                        code="invalid_binding_key",
+                        path=path,
+                        message=(
+                            "Binding keys must use the "
+                            "'<nodeId>.<propName>' format."
+                        ),
+                    )
+                )
+                continue
+
+            node = nodes.get(node_id)
+            if node is None:
+                issues.append(
+                    ValidationIssue(
+                        code="binding_node_missing",
+                        path=path,
+                        message=f"Binding node '{node_id}' does not exist.",
+                    )
+                )
+                continue
+
+            manifest = self._manifests.get(node.component, {})
+            prop_names = {
+                prop["name"] for prop in manifest.get("props", [])
+            }
+            if prop_name not in prop_names:
+                issues.append(
+                    ValidationIssue(
+                        code="unsupported_binding_prop",
+                        path=path,
+                        message=(
+                            f"Component '{node.component}' does not expose "
+                            f"the '{prop_name}' property."
+                        ),
                     )
                 )
 

@@ -9,6 +9,7 @@ import PropertyField from "@/components/PropertyField.vue";
 import { usePageEditor } from "@/editor/usePageEditor";
 import { findNodeLocation } from "@/editor/pageOperations";
 import { componentManifests } from "@/registry/components";
+import { usePageRuntime } from "@/runtime/usePageRuntime";
 import type {
   ComponentManifest,
   ComponentNode,
@@ -44,7 +45,18 @@ const {
   selectNode,
 } = pageEditor;
 
-const viewMode = ref<"preview" | "schema">("preview");
+const pageRuntime = usePageRuntime(page);
+const {
+  logs,
+  toast,
+  modal,
+  dispatchEvent,
+  resetRuntime,
+  closeToast,
+  closeModal,
+} = pageRuntime;
+
+const viewMode = ref<"edit" | "run" | "schema">("edit");
 const catalogQuery = ref("");
 const snapshotOpen = ref(false);
 const contextMenu = ref<{ nodeId: string; x: number; y: number } | null>(null);
@@ -102,6 +114,9 @@ const selectedManifest = computed(() =>
 );
 const eventCount = computed(
   () => Object.values(page.value.behaviors.events).flat().length,
+);
+const bindingCount = computed(
+  () => Object.keys(page.value.behaviors.bindings ?? {}).length,
 );
 const schemaText = computed(() => JSON.stringify(page.value, null, 2));
 
@@ -192,6 +207,10 @@ function handleCatalogDragStart(
   event: DragEvent,
   component: ComponentManifest,
 ): void {
+  if (viewMode.value !== "edit") {
+    event.preventDefault();
+    return;
+  }
   beginCatalogDrag(component.name, event);
 }
 
@@ -200,6 +219,9 @@ function handleNodeDragStart(event: DragEvent, nodeId: string): void {
 }
 
 function handleNodeDragOver(event: DragEvent, targetId: string): void {
+  if (viewMode.value !== "edit") {
+    return;
+  }
   const position = dropPositionFor(event, targetId);
   if (!canDropAt(targetId, position)) {
     dropTarget.value = null;
@@ -215,6 +237,9 @@ function handleNodeDragOver(event: DragEvent, targetId: string): void {
 }
 
 function handleNodeDrop(event: DragEvent, targetId: string): void {
+  if (viewMode.value !== "edit") {
+    return;
+  }
   const position = dropPositionFor(event, targetId);
   dropAt(targetId, position);
 }
@@ -254,6 +279,30 @@ function formatSnapshotTime(isoTime: string): string {
   }).format(new Date(isoTime));
 }
 
+function formatLogTime(isoTime: string): string {
+  return new Intl.DateTimeFormat("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(new Date(isoTime));
+}
+
+function setViewMode(mode: "edit" | "run" | "schema"): void {
+  if (mode === "run" && viewMode.value !== "run") {
+    resetRuntime();
+  }
+  viewMode.value = mode;
+}
+
+function handleRuntimeEvent(
+  nodeId: string,
+  eventName: string,
+  payload: unknown,
+  scope?: Record<string, unknown>,
+): void {
+  void dispatchEvent(nodeId, eventName, payload, scope);
+}
+
 function isTextEntryTarget(target: EventTarget | null): boolean {
   return (
     target instanceof HTMLElement &&
@@ -266,6 +315,8 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
   if (event.key === "Escape") {
     closeContextMenu();
     snapshotOpen.value = false;
+    closeToast();
+    closeModal();
     return;
   }
   if (isTextEntryTarget(event.target)) {
@@ -380,7 +431,9 @@ onBeforeUnmount(() => {
                   dragging?.type === 'catalog' &&
                   dragging.component === component.name,
               }"
-              :draggable="component.name !== 'Page'"
+              :draggable="
+                viewMode === 'edit' && component.name !== 'Page'
+              "
               @dragstart="handleCatalogDragStart($event, component)"
               @dragend="clearDrag"
             >
@@ -447,17 +500,25 @@ onBeforeUnmount(() => {
             <div class="segmented-control" aria-label="切换编辑器视图">
               <button
                 type="button"
-                :aria-pressed="viewMode === 'preview'"
-                :class="{ active: viewMode === 'preview' }"
-                @click="viewMode = 'preview'"
+                :aria-pressed="viewMode === 'edit'"
+                :class="{ active: viewMode === 'edit' }"
+                @click="setViewMode('edit')"
               >
-                页面预览
+                编辑画布
+              </button>
+              <button
+                type="button"
+                :aria-pressed="viewMode === 'run'"
+                :class="{ active: viewMode === 'run' }"
+                @click="setViewMode('run')"
+              >
+                运行
               </button>
               <button
                 type="button"
                 :aria-pressed="viewMode === 'schema'"
                 :class="{ active: viewMode === 'schema' }"
-                @click="viewMode = 'schema'"
+                @click="setViewMode('schema')"
               >
                 Schema
               </button>
@@ -506,10 +567,16 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="canvas-stage">
-            <article v-if="viewMode === 'preview'" class="page-frame">
+            <article v-if="viewMode !== 'schema'" class="page-frame">
               <div class="frame-meta">
-                <span>页面画布</span>
-                <span>拖拽编辑已启用</span>
+                <span>{{ viewMode === "run" ? "运行预览" : "页面画布" }}</span>
+                <span>
+                  {{
+                    viewMode === "run"
+                      ? "交互已启用"
+                      : "拖拽编辑已启用"
+                  }}
+                </span>
               </div>
               <div class="canvas-page">
                 <PageRenderer
@@ -519,12 +586,16 @@ onBeforeUnmount(() => {
                     dragging?.type === 'node' ? dragging.nodeId : undefined
                   "
                   :drop-target="dropTarget"
+                  :runtime="pageRuntime"
+                  :interactive="viewMode === 'run'"
+                  :editable="viewMode === 'edit'"
                   @select="selectNode"
                   @drag-start="handleNodeDragStart"
                   @drag-over="handleNodeDragOver"
                   @drop="handleNodeDrop"
                   @drag-end="clearDrag"
                   @context-menu="openContextMenu"
+                  @runtime-event="handleRuntimeEvent"
                 />
               </div>
             </article>
@@ -542,6 +613,7 @@ onBeforeUnmount(() => {
         <footer class="editor-footer">
           <span><strong>{{ allNodes.length }}</strong> 个节点</span>
           <span><strong>{{ eventCount }}</strong> 个动作</span>
+          <span><strong>{{ bindingCount }}</strong> 个数据绑定</span>
           <span><strong>{{ page.target }}</strong> 输出目标</span>
           <span>自动保存到浏览器</span>
         </footer>
@@ -616,7 +688,29 @@ onBeforeUnmount(() => {
             </article>
           </div>
           <p v-else class="empty-block">
-            尚未绑定事件。行为编辑器会在 M2 接入这里。
+            尚未绑定事件。切换到运行视图后，可以从执行日志观察其他组件的动作。
+          </p>
+        </section>
+
+        <section class="inspector-block runtime-log-section">
+          <div class="block-heading">
+            <h3>执行日志</h3>
+            <span>{{ logs.length }} 条</span>
+          </div>
+
+          <ol v-if="logs.length" class="runtime-log">
+            <li
+              v-for="entry in logs.slice(0, 12)"
+              :key="entry.id"
+              :class="`runtime-log__item--${entry.level}`"
+            >
+              <time :datetime="entry.time">{{ formatLogTime(entry.time) }}</time>
+              <strong>{{ entry.action }}</strong>
+              <p>{{ entry.message }}</p>
+            </li>
+          </ol>
+          <p v-else class="empty-block">
+            切换到“运行”并操作页面后，这里会显示事件、状态更新和请求结果。
           </p>
         </section>
 
@@ -652,6 +746,39 @@ onBeforeUnmount(() => {
       @duplicate="runCurrentContextAction(duplicateExistingNode)"
       @remove="runCurrentContextAction(removeExistingNode)"
     />
+
+    <Teleport to="body">
+      <Transition name="runtime-toast">
+        <button
+          v-if="toast"
+          class="runtime-toast"
+          type="button"
+          aria-live="polite"
+          @click="closeToast"
+        >
+          {{ toast.message }}
+        </button>
+      </Transition>
+
+      <Transition name="runtime-modal">
+        <div
+          v-if="modal"
+          class="runtime-modal-backdrop"
+          @click.self="closeModal"
+        >
+          <section
+            class="runtime-modal"
+            role="dialog"
+            aria-modal="true"
+            :aria-label="modal.title"
+          >
+            <h2>{{ modal.title }}</h2>
+            <p>{{ modal.message }}</p>
+            <button type="button" @click="closeModal">关闭</button>
+          </section>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>
 

@@ -76,8 +76,34 @@ try {
     "Autosave did not preserve the edited and duplicated buttons.",
   );
 
+  await page.getByRole("button", { name: "运行", exact: true }).click();
+  const runtimeInput = page.getByPlaceholder("搜索订单号或客户");
+  await runtimeInput.fill("北岸");
+  await page.getByRole("button", { name: "查询订单", exact: true }).click();
+  await page.locator(".runtime-toast").waitFor();
+  await page.waitForTimeout(450);
+
+  const tableBody = page.locator(".node--table tbody");
+  const filteredTable = await tableBody.innerText();
+  assert(
+    filteredTable.includes("北岸科技") && !filteredTable.includes("青禾工作室"),
+    "The mocked request did not update the bound table data.",
+  );
+  await page
+    .locator(".runtime-log")
+    .getByText(/searchOrders 返回 1 条数据/)
+    .waitFor();
+
+  await runtimeInput.fill("不存在的客户");
+  await page.getByRole("button", { name: "查询订单", exact: true }).click();
+  await page.getByText("没有找到匹配的订单", { exact: false }).waitFor();
+  assert(
+    (await tableBody.locator("tr").count()) === 0,
+    "The empty-result condition did not replace the table rows.",
+  );
+
   console.log(
-    "E2E smoke passed: insert, property edit, undo, redo, duplicate, snapshot, autosave reload.",
+    "E2E smoke passed: editor operations, autosave reload, runtime search, binding and condition rendering.",
   );
 } finally {
   await browser.close();

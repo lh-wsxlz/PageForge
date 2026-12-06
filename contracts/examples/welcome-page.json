@@ -5,7 +5,28 @@
   "target": "vue3",
   "state": {
     "query": "",
+    "loading": false,
     "orders": [
+      {
+        "id": "SO-1048",
+        "customer": "青禾工作室",
+        "amount": "¥ 8,420",
+        "status": "待发货"
+      },
+      {
+        "id": "SO-1047",
+        "customer": "北岸科技",
+        "amount": "¥ 12,680",
+        "status": "已完成"
+      },
+      {
+        "id": "SO-1046",
+        "customer": "有间设计",
+        "amount": "¥ 3,240",
+        "status": "处理中"
+      }
+    ],
+    "filteredOrders": [
       {
         "id": "SO-1048",
         "customer": "青禾工作室",
@@ -84,7 +105,7 @@
             "id": "header_badge",
             "component": "Badge",
             "props": {
-              "text": "Schema contract ready",
+              "text": "运行时已就绪",
               "tone": "success"
             },
             "children": []
@@ -138,7 +159,8 @@
                     "component": "Button",
                     "props": {
                       "text": "查询订单",
-                      "variant": "primary"
+                      "variant": "primary",
+                      "disabled": false
                     },
                     "children": []
                   }
@@ -188,6 +210,25 @@
                   ]
                 },
                 "children": []
+              },
+              {
+                "id": "empty_orders",
+                "component": "Text",
+                "props": {
+                  "text": "没有找到匹配的订单。调整搜索词后再试一次。",
+                  "variant": "body"
+                },
+                "when": {
+                  "operator": "equals",
+                  "left": "$state.filteredOrders.length",
+                  "right": 0
+                },
+                "transition": "fade",
+                "style": {
+                  "padding": "18px 0",
+                  "color": "#667780"
+                },
+                "children": []
               }
             ]
           },
@@ -196,14 +237,14 @@
             "component": "Card",
             "props": {
               "title": "下一阶段",
-              "description": "M0 验证的是同一份 Schema 能同时被前端渲染和后端校验。"
+              "description": "M2 已接入页面状态、绑定、条件和模拟请求。"
             },
             "children": [
               {
                 "id": "next_step_copy",
                 "component": "Text",
                 "props": {
-                  "text": "M1 将加入组件拖拽、属性面板、撤销与自动保存。",
+                  "text": "切换到“运行”视图，输入客户名称并查询订单，右侧执行日志会展示每一步动作。",
                   "variant": "body"
                 },
                 "children": []
@@ -215,6 +256,11 @@
     ]
   },
   "behaviors": {
+    "bindings": {
+      "search_input.value": "$state.query",
+      "search_button.disabled": "$state.loading",
+      "orders_table.data": "$state.filteredOrders"
+    },
     "events": {
       "search_input.change": [
         {
@@ -227,10 +273,36 @@
       ],
       "search_button.click": [
         {
+          "type": "setState",
+          "params": {
+            "path": "loading",
+            "value": true
+          }
+        },
+        {
           "type": "request",
           "params": {
             "requestId": "searchOrders",
-            "query": "$state.query"
+            "resultPath": "filteredOrders",
+            "mock": {
+              "source": "$state.orders",
+              "fields": ["id", "customer", "status"],
+              "query": "$state.query",
+              "delay": 320
+            }
+          }
+        },
+        {
+          "type": "setState",
+          "params": {
+            "path": "loading",
+            "value": false
+          }
+        },
+        {
+          "type": "showToast",
+          "params": {
+            "message": "订单列表已更新"
           }
         }
       ]
