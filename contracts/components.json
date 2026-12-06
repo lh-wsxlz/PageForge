@@ -1,0 +1,234 @@
+{
+  "schemaVersion": 1,
+  "components": [
+    {
+      "name": "Page",
+      "title": "页面",
+      "description": "页面根容器，负责页面背景和整体内容区域。",
+      "category": "layout",
+      "acceptsChildren": true,
+      "events": [],
+      "props": [
+        {
+          "name": "background",
+          "label": "背景色",
+          "type": "color",
+          "default": "#fbfaf7"
+        }
+      ]
+    },
+    {
+      "name": "Container",
+      "title": "容器",
+      "description": "用于组织一组相关内容的通用容器。",
+      "category": "layout",
+      "acceptsChildren": true,
+      "events": [],
+      "props": [
+        {
+          "name": "padding",
+          "label": "内边距",
+          "type": "string",
+          "default": "24px"
+        }
+      ]
+    },
+    {
+      "name": "Row",
+      "title": "横向布局",
+      "description": "将子组件按水平方向排列。",
+      "category": "layout",
+      "acceptsChildren": true,
+      "events": [],
+      "props": [
+        {
+          "name": "gap",
+          "label": "间距",
+          "type": "number",
+          "default": 16
+        },
+        {
+          "name": "align",
+          "label": "垂直对齐",
+          "type": "select",
+          "default": "center",
+          "options": ["start", "center", "end", "stretch"]
+        }
+      ]
+    },
+    {
+      "name": "Column",
+      "title": "纵向布局",
+      "description": "将子组件按垂直方向排列。",
+      "category": "layout",
+      "acceptsChildren": true,
+      "events": [],
+      "props": [
+        {
+          "name": "gap",
+          "label": "间距",
+          "type": "number",
+          "default": 12
+        }
+      ]
+    },
+    {
+      "name": "Card",
+      "title": "卡片",
+      "description": "带标题和内容区域的内容卡片。",
+      "category": "content",
+      "acceptsChildren": true,
+      "events": [],
+      "props": [
+        {
+          "name": "title",
+          "label": "标题",
+          "type": "string",
+          "default": "卡片标题"
+        },
+        {
+          "name": "description",
+          "label": "说明",
+          "type": "string",
+          "default": ""
+        }
+      ]
+    },
+    {
+      "name": "Text",
+      "title": "文本",
+      "description": "显示标题、正文或辅助说明。",
+      "category": "content",
+      "acceptsChildren": false,
+      "events": [],
+      "props": [
+        {
+          "name": "text",
+          "label": "文本",
+          "type": "textarea",
+          "default": "文本内容"
+        },
+        {
+          "name": "variant",
+          "label": "样式",
+          "type": "select",
+          "default": "body",
+          "options": ["display", "heading", "body", "caption"]
+        }
+      ]
+    },
+    {
+      "name": "Button",
+      "title": "按钮",
+      "description": "触发操作的基础按钮。",
+      "category": "action",
+      "acceptsChildren": false,
+      "events": ["click"],
+      "props": [
+        {
+          "name": "text",
+          "label": "按钮文字",
+          "type": "string",
+          "default": "按钮"
+        },
+        {
+          "name": "variant",
+          "label": "样式",
+          "type": "select",
+          "default": "primary",
+          "options": ["primary", "secondary", "ghost"]
+        }
+      ]
+    },
+    {
+      "name": "Input",
+      "title": "输入框",
+      "description": "接收单行文本输入。",
+      "category": "form",
+      "acceptsChildren": false,
+      "events": ["change", "focus", "blur"],
+      "props": [
+        {
+          "name": "placeholder",
+          "label": "占位文字",
+          "type": "string",
+          "default": "请输入"
+        },
+        {
+          "name": "value",
+          "label": "值",
+          "type": "string",
+          "default": ""
+        }
+      ]
+    },
+    {
+      "name": "Image",
+      "title": "图片",
+      "description": "展示图片资源。",
+      "category": "media",
+      "acceptsChildren": false,
+      "events": ["load", "error"],
+      "props": [
+        {
+          "name": "src",
+          "label": "图片地址",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "alt",
+          "label": "替代文字",
+          "type": "string",
+          "default": ""
+        }
+      ]
+    },
+    {
+      "name": "Badge",
+      "title": "标签",
+      "description": "显示状态或分类标签。",
+      "category": "content",
+      "acceptsChildren": false,
+      "events": [],
+      "props": [
+        {
+          "name": "text",
+          "label": "文字",
+          "type": "string",
+          "default": "标签"
+        },
+        {
+          "name": "tone",
+          "label": "色调",
+          "type": "select",
+          "default": "neutral",
+          "options": ["neutral", "success", "warning", "danger"]
+        }
+      ]
+    },
+    {
+      "name": "Table",
+      "title": "表格",
+      "description": "按列展示结构化数据。",
+      "category": "data",
+      "acceptsChildren": false,
+      "events": ["rowClick"],
+      "props": [
+        {
+          "name": "columns",
+          "label": "列",
+          "type": "json",
+          "default": []
+        },
+        {
+          "name": "data",
+          "label": "数据",
+          "type": "json",
+          "default": []
+        }
+      ]
+    }
+  ]
+}
+

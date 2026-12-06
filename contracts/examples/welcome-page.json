@@ -1,0 +1,240 @@
+{
+  "schemaVersion": 1,
+  "id": "page_welcome",
+  "name": "PageForge 工作台",
+  "target": "vue3",
+  "state": {
+    "query": "",
+    "orders": [
+      {
+        "id": "SO-1048",
+        "customer": "青禾工作室",
+        "amount": "¥ 8,420",
+        "status": "待发货"
+      },
+      {
+        "id": "SO-1047",
+        "customer": "北岸科技",
+        "amount": "¥ 12,680",
+        "status": "已完成"
+      },
+      {
+        "id": "SO-1046",
+        "customer": "有间设计",
+        "amount": "¥ 3,240",
+        "status": "处理中"
+      }
+    ]
+  },
+  "root": {
+    "id": "page_root",
+    "component": "Page",
+    "props": {
+      "background": "#fbfaf7"
+    },
+    "style": {
+      "minHeight": "100%"
+    },
+    "children": [
+      {
+        "id": "page_header",
+        "component": "Row",
+        "props": {
+          "gap": 18,
+          "align": "center"
+        },
+        "style": {
+          "justifyContent": "space-between",
+          "borderBottom": "1px solid #e8e4dc",
+          "paddingBottom": "22px"
+        },
+        "children": [
+          {
+            "id": "header_copy",
+            "component": "Column",
+            "props": {
+              "gap": 6
+            },
+            "children": [
+              {
+                "id": "header_eyebrow",
+                "component": "Text",
+                "props": {
+                  "text": "PAGEFORGE / AGENT WORKBENCH",
+                  "variant": "caption"
+                },
+                "style": {
+                  "color": "#9c4d2d",
+                  "letterSpacing": "0.14em"
+                },
+                "children": []
+              },
+              {
+                "id": "header_title",
+                "component": "Text",
+                "props": {
+                  "text": "把描述变成可编辑的页面",
+                  "variant": "display"
+                },
+                "children": []
+              }
+            ]
+          },
+          {
+            "id": "header_badge",
+            "component": "Badge",
+            "props": {
+              "text": "Schema contract ready",
+              "tone": "success"
+            },
+            "children": []
+          }
+        ]
+      },
+      {
+        "id": "page_content",
+        "component": "Column",
+        "props": {
+          "gap": 20
+        },
+        "style": {
+          "paddingTop": "28px"
+        },
+        "children": [
+          {
+            "id": "search_card",
+            "component": "Card",
+            "props": {
+              "title": "订单概览",
+              "description": "组件树、页面状态与事件模型来自同一份页面文档。"
+            },
+            "children": [
+              {
+                "id": "search_row",
+                "component": "Row",
+                "props": {
+                  "gap": 12,
+                  "align": "center"
+                },
+                "style": {
+                  "marginBottom": "18px"
+                },
+                "children": [
+                  {
+                    "id": "search_input",
+                    "component": "Input",
+                    "props": {
+                      "placeholder": "搜索订单号或客户",
+                      "value": ""
+                    },
+                    "style": {
+                      "flex": "1",
+                      "minWidth": "220px"
+                    },
+                    "children": []
+                  },
+                  {
+                    "id": "search_button",
+                    "component": "Button",
+                    "props": {
+                      "text": "查询订单",
+                      "variant": "primary"
+                    },
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "id": "orders_table",
+                "component": "Table",
+                "props": {
+                  "columns": [
+                    {
+                      "key": "id",
+                      "label": "订单号"
+                    },
+                    {
+                      "key": "customer",
+                      "label": "客户"
+                    },
+                    {
+                      "key": "amount",
+                      "label": "金额"
+                    },
+                    {
+                      "key": "status",
+                      "label": "状态"
+                    }
+                  ],
+                  "data": [
+                    {
+                      "id": "SO-1048",
+                      "customer": "青禾工作室",
+                      "amount": "¥ 8,420",
+                      "status": "待发货"
+                    },
+                    {
+                      "id": "SO-1047",
+                      "customer": "北岸科技",
+                      "amount": "¥ 12,680",
+                      "status": "已完成"
+                    },
+                    {
+                      "id": "SO-1046",
+                      "customer": "有间设计",
+                      "amount": "¥ 3,240",
+                      "status": "处理中"
+                    }
+                  ]
+                },
+                "children": []
+              }
+            ]
+          },
+          {
+            "id": "next_step_card",
+            "component": "Card",
+            "props": {
+              "title": "下一阶段",
+              "description": "M0 验证的是同一份 Schema 能同时被前端渲染和后端校验。"
+            },
+            "children": [
+              {
+                "id": "next_step_copy",
+                "component": "Text",
+                "props": {
+                  "text": "M1 将加入组件拖拽、属性面板、撤销与自动保存。",
+                  "variant": "body"
+                },
+                "children": []
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "behaviors": {
+    "events": {
+      "search_input.change": [
+        {
+          "type": "setState",
+          "params": {
+            "path": "query",
+            "value": "$event.target.value"
+          }
+        }
+      ],
+      "search_button.click": [
+        {
+          "type": "request",
+          "params": {
+            "requestId": "searchOrders",
+            "query": "$state.query"
+          }
+        }
+      ]
+    }
+  }
+}
+
