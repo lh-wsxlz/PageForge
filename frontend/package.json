@@ -6,15 +6,19 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
-    "typecheck": "vue-tsc --noEmit"
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run",
+    "test:e2e": "node scripts/editor-smoke.mjs"
   },
   "dependencies": {
     "vue": "^3.5.13"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.1",
+    "playwright-core": "^1.65.2",
     "typescript": "~5.7.2",
     "vite": "^6.1.0",
+    "vitest": "^5.1.2",
     "vue-tsc": "^3.4.0"
   }
 }

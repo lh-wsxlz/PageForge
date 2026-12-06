@@ -1,20 +1,53 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
 import samplePageJson from "@contracts/examples/welcome-page.json";
 
+import NodeContextMenu from "@/components/NodeContextMenu.vue";
 import PageRenderer from "@/components/PageRenderer.vue";
+import PropertyField from "@/components/PropertyField.vue";
+import { usePageEditor } from "@/editor/usePageEditor";
+import { findNodeLocation } from "@/editor/pageOperations";
 import { componentManifests } from "@/registry/components";
 import type {
   ComponentManifest,
   ComponentNode,
+  ComponentProp,
   PageDocument,
 } from "@/types/page";
 
-const page = samplePageJson as unknown as PageDocument;
-const selectedId = ref("search_card");
+const pageEditor = usePageEditor(samplePageJson as unknown as PageDocument);
+const {
+  page,
+  selectedId,
+  selectedNode,
+  allNodes,
+  snapshots,
+  autosaveLabel,
+  canUndo,
+  canRedo,
+  dragging,
+  dropTarget,
+  duplicateExistingNode,
+  removeExistingNode,
+  moveExistingSibling,
+  updateNodeProp,
+  canDropAt,
+  dropPositionFor,
+  beginCatalogDrag,
+  beginNodeDrag,
+  clearDrag,
+  dropAt,
+  undo,
+  redo,
+  restoreSnapshot,
+  selectNode,
+} = pageEditor;
+
 const viewMode = ref<"preview" | "schema">("preview");
 const catalogQuery = ref("");
+const snapshotOpen = ref(false);
+const contextMenu = ref<{ nodeId: string; x: number; y: number } | null>(null);
 
 const categoryLabels: Record<string, string> = {
   layout: "布局",
@@ -42,46 +75,35 @@ const componentGlyphs: Record<string, string> = {
 const horizontalRulers = [0, 240, 480, 720, 960, 1200];
 const verticalRulers = [0, 320, 640, 960];
 
-function flattenNodes(node: ComponentNode): ComponentNode[] {
-  return [node, ...node.children.flatMap(flattenNodes)];
-}
-
-function findNodePath(
-  node: ComponentNode,
-  targetId: string,
-  path: ComponentNode[] = [],
-): ComponentNode[] | null {
-  const nextPath = [...path, node];
-  if (node.id === targetId) {
-    return nextPath;
-  }
-
-  for (const child of node.children) {
-    const result = findNodePath(child, targetId, nextPath);
-    if (result) {
-      return result;
+function findNodePath(nodeId: string): ComponentNode[] {
+  const path: ComponentNode[] = [];
+  const visit = (node: ComponentNode): boolean => {
+    path.push(node);
+    if (node.id === nodeId) {
+      return true;
     }
-  }
-
-  return null;
+    for (const child of node.children) {
+      if (visit(child)) {
+        return true;
+      }
+    }
+    path.pop();
+    return false;
+  };
+  visit(page.value.root);
+  return path.length ? path : [page.value.root];
 }
 
-const allNodes = computed(() => flattenNodes(page.root));
-const selectedPath = computed(
-  () => findNodePath(page.root, selectedId.value) ?? [page.root],
-);
-const selectedNode = computed(
-  () => allNodes.value.find((node) => node.id === selectedId.value) ?? page.root,
-);
+const selectedPath = computed(() => findNodePath(selectedId.value));
 const selectedManifest = computed(() =>
   componentManifests.find(
     (component) => component.name === selectedNode.value.component,
   ),
 );
 const eventCount = computed(
-  () => Object.values(page.behaviors.events).flat().length,
+  () => Object.values(page.value.behaviors.events).flat().length,
 );
-const schemaText = computed(() => JSON.stringify(page, null, 2));
+const schemaText = computed(() => JSON.stringify(page.value, null, 2));
 
 const filteredComponents = computed(() => {
   const query = catalogQuery.value.trim().toLocaleLowerCase();
@@ -111,19 +133,11 @@ const catalogGroups = computed(() => {
   }));
 });
 
-const selectedProperties = computed(() =>
-  Object.entries(selectedNode.value.props).map(([name, value]) => ({
-    name,
-    label:
-      selectedManifest.value?.props.find((prop) => prop.name === name)?.label ??
-      name,
-    value: formatValue(value),
-  })),
-);
+const selectedProperties = computed(() => selectedManifest.value?.props ?? []);
 
 const selectedEvents = computed(() => {
   const prefix = `${selectedNode.value.id}.`;
-  return Object.entries(page.behaviors.events)
+  return Object.entries(page.value.behaviors.events)
     .filter(([key]) => key.startsWith(prefix))
     .map(([key, actions]) => ({
       key,
@@ -132,19 +146,167 @@ const selectedEvents = computed(() => {
     }));
 });
 
+const contextNode = computed(() => {
+  if (!contextMenu.value) {
+    return null;
+  }
+  return (
+    allNodes.value.find((node) => node.id === contextMenu.value?.nodeId) ?? null
+  );
+});
+const contextLocation = computed(() => {
+  if (!contextMenu.value) {
+    return null;
+  }
+  return findNodeLocation(page.value.root, contextMenu.value.nodeId);
+});
+const contextCanMoveUp = computed(
+  () => Boolean(contextLocation.value?.parent && contextLocation.value.index > 0),
+);
+const contextCanMoveDown = computed(() => {
+  const location = contextLocation.value;
+  return Boolean(
+    location?.parent &&
+      location.index < location.parent.children.length - 1,
+  );
+});
+
 function iconFor(componentName: string): string {
   return componentGlyphs[componentName] ?? "◇";
 }
 
-function formatValue(value: unknown): string {
-  if (value === null || value === undefined || value === "") {
-    return "空";
-  }
-  if (typeof value === "object") {
-    return JSON.stringify(value);
-  }
-  return String(value);
+function propertyValue(property: ComponentProp): unknown {
+  return selectedNode.value.props[property.name] ?? property.default;
 }
+
+function updateProperty(property: ComponentProp, value: unknown): void {
+  updateNodeProp(
+    selectedNode.value.id,
+    property.name,
+    value,
+    `编辑${property.label}`,
+  );
+}
+
+function handleCatalogDragStart(
+  event: DragEvent,
+  component: ComponentManifest,
+): void {
+  beginCatalogDrag(component.name, event);
+}
+
+function handleNodeDragStart(event: DragEvent, nodeId: string): void {
+  beginNodeDrag(nodeId, event);
+}
+
+function handleNodeDragOver(event: DragEvent, targetId: string): void {
+  const position = dropPositionFor(event, targetId);
+  if (!canDropAt(targetId, position)) {
+    dropTarget.value = null;
+    return;
+  }
+
+  event.preventDefault();
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect =
+      dragging.value?.type === "catalog" ? "copy" : "move";
+  }
+  dropTarget.value = { nodeId: targetId, position };
+}
+
+function handleNodeDrop(event: DragEvent, targetId: string): void {
+  const position = dropPositionFor(event, targetId);
+  dropAt(targetId, position);
+}
+
+function openContextMenu(event: MouseEvent, nodeId: string): void {
+  selectNode(nodeId);
+  contextMenu.value = {
+    nodeId,
+    x: Math.min(event.clientX, window.innerWidth - 190),
+    y: Math.min(event.clientY, window.innerHeight - 250),
+  };
+}
+
+function closeContextMenu(): void {
+  contextMenu.value = null;
+}
+
+function runCurrentContextAction(action: (nodeId: string) => void): void {
+  const nodeId = contextMenu.value?.nodeId;
+  if (!nodeId) {
+    return;
+  }
+  action(nodeId);
+  closeContextMenu();
+}
+
+function restoreAndClose(snapshotId: string): void {
+  restoreSnapshot(snapshotId);
+  snapshotOpen.value = false;
+}
+
+function formatSnapshotTime(isoTime: string): string {
+  return new Intl.DateTimeFormat("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(new Date(isoTime));
+}
+
+function isTextEntryTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLElement &&
+    (target.isContentEditable ||
+      ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+  );
+}
+
+function handleGlobalKeydown(event: KeyboardEvent): void {
+  if (event.key === "Escape") {
+    closeContextMenu();
+    snapshotOpen.value = false;
+    return;
+  }
+  if (isTextEntryTarget(event.target)) {
+    return;
+  }
+
+  const commandKey = event.ctrlKey || event.metaKey;
+  if (commandKey && event.key.toLowerCase() === "z") {
+    event.preventDefault();
+    event.shiftKey ? redo() : undo();
+  } else if (commandKey && event.key.toLowerCase() === "y") {
+    event.preventDefault();
+    redo();
+  }
+}
+
+function handleGlobalPointerDown(event: PointerEvent): void {
+  const target = event.target;
+  if (!(target instanceof Element)) {
+    return;
+  }
+  if (contextMenu.value && !target.closest(".node-context-menu")) {
+    closeContextMenu();
+  }
+  if (
+    snapshotOpen.value &&
+    !target.closest(".snapshot-popover") &&
+    !target.closest("[data-snapshot-toggle]")
+  ) {
+    snapshotOpen.value = false;
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", handleGlobalKeydown);
+  window.addEventListener("pointerdown", handleGlobalPointerDown);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleGlobalKeydown);
+  window.removeEventListener("pointerdown", handleGlobalPointerDown);
+});
 </script>
 
 <template>
@@ -170,7 +332,7 @@ function formatValue(value: unknown): string {
           Vue 3
         </span>
         <span class="command-status__divider" aria-hidden="true"></span>
-        <span>Schema 已同步</span>
+        <span>{{ autosaveLabel }}</span>
       </div>
     </header>
 
@@ -179,7 +341,7 @@ function formatValue(value: unknown): string {
         <div class="panel-title">
           <div>
             <span class="panel-kicker">组件资源</span>
-            <h2>从组件开始</h2>
+            <h2>拖入页面</h2>
           </div>
           <span class="panel-count">{{ filteredComponents.length }}</span>
         </div>
@@ -212,6 +374,15 @@ function formatValue(value: unknown): string {
               v-for="component in group.components"
               :key="component.name"
               class="catalog-item"
+              :class="{
+                'catalog-item--fixed': component.name === 'Page',
+                'catalog-item--dragging':
+                  dragging?.type === 'catalog' &&
+                  dragging.component === component.name,
+              }"
+              :draggable="component.name !== 'Page'"
+              @dragstart="handleCatalogDragStart($event, component)"
+              @dragend="clearDrag"
             >
               <span class="asset-glyph" aria-hidden="true">
                 {{ iconFor(component.name) }}
@@ -221,7 +392,13 @@ function formatValue(value: unknown): string {
                 <span>{{ component.description }}</span>
               </span>
               <span class="asset-kind">
-                {{ component.acceptsChildren ? "容器" : "原子" }}
+                {{
+                  component.name === "Page"
+                    ? "根节点"
+                    : component.acceptsChildren
+                      ? "容器"
+                      : "原子"
+                }}
               </span>
             </article>
           </section>
@@ -232,8 +409,8 @@ function formatValue(value: unknown): string {
         </div>
 
         <div class="rail-footer">
-          <span class="stage-tag">M1</span>
-          <p>拖拽、嵌套和属性编辑将在下一阶段接入。</p>
+          <span class="stage-tag">拖拽</span>
+          <p>拖到容器中部可嵌套；拖到边缘可调整顺序。</p>
         </div>
       </aside>
 
@@ -247,23 +424,76 @@ function formatValue(value: unknown): string {
             </div>
           </div>
 
-          <div class="segmented-control" aria-label="切换编辑器视图">
+          <div class="editor-actions">
+            <div class="history-actions" aria-label="编辑历史">
+              <button
+                type="button"
+                title="撤销 Ctrl+Z"
+                :disabled="!canUndo"
+                @click="undo"
+              >
+                撤销
+              </button>
+              <button
+                type="button"
+                title="重做 Ctrl+Shift+Z"
+                :disabled="!canRedo"
+                @click="redo"
+              >
+                重做
+              </button>
+            </div>
+
+            <div class="segmented-control" aria-label="切换编辑器视图">
+              <button
+                type="button"
+                :aria-pressed="viewMode === 'preview'"
+                :class="{ active: viewMode === 'preview' }"
+                @click="viewMode = 'preview'"
+              >
+                页面预览
+              </button>
+              <button
+                type="button"
+                :aria-pressed="viewMode === 'schema'"
+                :class="{ active: viewMode === 'schema' }"
+                @click="viewMode = 'schema'"
+              >
+                Schema
+              </button>
+            </div>
+
             <button
+              class="snapshot-toggle"
               type="button"
-              :aria-pressed="viewMode === 'preview'"
-              :class="{ active: viewMode === 'preview' }"
-              @click="viewMode = 'preview'"
+              data-snapshot-toggle
+              :aria-expanded="snapshotOpen"
+              @click="snapshotOpen = !snapshotOpen"
             >
-              页面预览
+              版本 {{ snapshots.length }}
             </button>
-            <button
-              type="button"
-              :aria-pressed="viewMode === 'schema'"
-              :class="{ active: viewMode === 'schema' }"
-              @click="viewMode = 'schema'"
-            >
-              Schema
-            </button>
+
+            <div v-if="snapshotOpen" class="snapshot-popover">
+              <div class="snapshot-popover__heading">
+                <strong>页面快照</strong>
+                <span>自动保留最近 12 个</span>
+              </div>
+              <button
+                v-for="snapshot in snapshots"
+                :key="snapshot.id"
+                type="button"
+                class="snapshot-item"
+                @click="restoreAndClose(snapshot.id)"
+              >
+                <span>{{ snapshot.label }}</span>
+                <time :datetime="snapshot.createdAt">
+                  {{ formatSnapshotTime(snapshot.createdAt) }}
+                </time>
+              </button>
+              <p v-if="snapshots.length === 0" class="snapshot-empty">
+                编辑页面后会在这里生成快照。
+              </p>
+            </div>
           </div>
         </div>
 
@@ -279,13 +509,22 @@ function formatValue(value: unknown): string {
             <article v-if="viewMode === 'preview'" class="page-frame">
               <div class="frame-meta">
                 <span>页面画布</span>
-                <span>1440 px / 自适应高度</span>
+                <span>拖拽编辑已启用</span>
               </div>
               <div class="canvas-page">
                 <PageRenderer
                   :nodes="[page.root]"
                   :selected-id="selectedId"
-                  @select="selectedId = $event"
+                  :dragging-node-id="
+                    dragging?.type === 'node' ? dragging.nodeId : undefined
+                  "
+                  :drop-target="dropTarget"
+                  @select="selectNode"
+                  @drag-start="handleNodeDragStart"
+                  @drag-over="handleNodeDragOver"
+                  @drop="handleNodeDrop"
+                  @drag-end="clearDrag"
+                  @context-menu="openContextMenu"
                 />
               </div>
             </article>
@@ -304,6 +543,7 @@ function formatValue(value: unknown): string {
           <span><strong>{{ allNodes.length }}</strong> 个节点</span>
           <span><strong>{{ eventCount }}</strong> 个动作</span>
           <span><strong>{{ page.target }}</strong> 输出目标</span>
+          <span>自动保存到浏览器</span>
         </footer>
       </main>
 
@@ -338,17 +578,18 @@ function formatValue(value: unknown): string {
             <span>{{ selectedProperties.length }} 项</span>
           </div>
 
-          <dl v-if="selectedProperties.length" class="property-list">
-            <div
+          <div v-if="selectedProperties.length" class="property-list">
+            <PropertyField
               v-for="property in selectedProperties"
               :key="property.name"
-              class="property-row"
-            >
-              <dt>{{ property.label }}</dt>
-              <dd :title="property.value">{{ property.value }}</dd>
-            </div>
-          </dl>
-          <p v-else class="empty-block">这个组件暂时没有可编辑属性。</p>
+              :property="property"
+              :value="propertyValue(property)"
+              @update="updateProperty(property, $event)"
+            />
+          </div>
+          <p v-else class="empty-block">
+            这个组件没有可编辑属性。右键画布节点可以复制、移动或删除。
+          </p>
         </section>
 
         <section class="inspector-block">
@@ -375,7 +616,7 @@ function formatValue(value: unknown): string {
             </article>
           </div>
           <p v-else class="empty-block">
-            尚未绑定事件。后续可以从右侧检查器添加动作。
+            尚未绑定事件。行为编辑器会在 M2 接入这里。
           </p>
         </section>
 
@@ -395,6 +636,22 @@ function formatValue(value: unknown): string {
         </section>
       </aside>
     </div>
+
+    <NodeContextMenu
+      v-if="contextMenu && contextNode"
+      :x="contextMenu.x"
+      :y="contextMenu.y"
+      :node-title="contextNode.component"
+      :can-move-up="contextCanMoveUp"
+      :can-move-down="contextCanMoveDown"
+      :can-duplicate="contextNode.id !== page.root.id"
+      :can-delete="contextNode.id !== page.root.id"
+      @edit="runCurrentContextAction(selectNode)"
+      @move-up="runCurrentContextAction((nodeId) => moveExistingSibling(nodeId, -1))"
+      @move-down="runCurrentContextAction((nodeId) => moveExistingSibling(nodeId, 1))"
+      @duplicate="runCurrentContextAction(duplicateExistingNode)"
+      @remove="runCurrentContextAction(removeExistingNode)"
+    />
   </div>
 </template>
 

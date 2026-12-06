@@ -1,15 +1,23 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
+import type { DropPosition } from "@/editor/pageOperations";
 import type { ComponentNode } from "@/types/page";
 
 const props = defineProps<{
   node: ComponentNode;
   selected: boolean;
+  dragging?: boolean;
+  dropPosition?: DropPosition | null;
 }>();
 
 const emit = defineEmits<{
   select: [nodeId: string];
+  dragStart: [event: DragEvent, nodeId: string];
+  dragOver: [event: DragEvent, nodeId: string];
+  drop: [event: DragEvent, nodeId: string];
+  dragEnd: [];
+  contextMenu: [event: MouseEvent, nodeId: string];
 }>();
 
 const tagByComponent: Record<string, string> = {
@@ -53,7 +61,13 @@ const classes = computed(() => [
   `node--${props.node.component.toLowerCase()}-${String(
     props.node.props.variant ?? props.node.props.tone ?? "default",
   )}`,
-  { "node--selected": props.selected },
+  {
+    "node--selected": props.selected,
+    "node--dragging": props.dragging,
+    "node--drop-inside": props.dropPosition === "inside",
+    "node--drop-before": props.dropPosition === "before",
+    "node--drop-after": props.dropPosition === "after",
+  },
 ]);
 
 const attributes = computed(() => {
@@ -114,7 +128,15 @@ function cell(row: Record<string, unknown>, key: unknown): string {
     v-bind="attributes"
     :class="classes"
     :style="style"
+    :data-node-id="node.id"
+    :data-component="node.component"
+    :draggable="node.component !== 'Page'"
     @click.stop="emit('select', node.id)"
+    @dragstart.stop="emit('dragStart', $event, node.id)"
+    @dragover.stop.prevent="emit('dragOver', $event, node.id)"
+    @drop.stop.prevent="emit('drop', $event, node.id)"
+    @dragend.stop="emit('dragEnd')"
+    @contextmenu.stop.prevent="emit('contextMenu', $event, node.id)"
   >
     <template v-if="node.component === 'Card'">
       <header v-if="node.props.title" class="node__card-header">

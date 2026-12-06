@@ -1,103 +1,99 @@
-# PageForge Agent Delivery Plan
+# PageForge Agent 开发计划
 
 ## 产品边界
 
-首个版本面向 Vue 3 和单一的、项目级框架。Agent 在一个框架无关的页面 IR（中间表示）和独立的行为模型上操作。生成的原始 Vue 代码是输出和逃生通道（escape hatch），而非主要的编辑来源。
+首个版本面向 Vue 3 和单一的、项目级框架。Agent 在一个框架无关的页面 IR（中间表示）和独立的行为模型上操作。生成的原始 Vue 代码是输出和高级逃生通道，而不是主要的编辑来源。
 
-首个版本有意不支持 React、实时协作、任意 npm 包，以及双向的源码/AST 编辑。
+首个版本有意不支持 React、实时协作、任意 npm 包，以及双向的源码与 AST 编辑。
 
 ## 架构决策
 
-页面文档是权威的编辑模型。
+- 页面文档是权威的编辑模型。
+- 组件通过 Manifest 暴露属性、事件、插槽和子节点约束。
+- Agent 的变更使用经过校验的补丁，而不是重新生成整个页面。
+- 可视化编辑和 Agent 编辑写入同一个语义模型。
+- 常见行为使用声明式模型，高级场景使用隔离的代码逃生通道。
+- 由单个 LangGraph 工作流负责编排。只有出现可度量的独立子问题时，才引入多 Agent 协作。
 
-组件暴露清单（manifest），其中包含 props、events、slots 和子节点约束。
-
-Agent 的变更使用经过校验的补丁（patch），而不是重新生成整个页面。
-
-可视化编辑和 Agent 编辑写入同一个语义模型。
-
-行为在常见场景下是声明式的，并对高级场景使用隔离的代码逃生通道。
-
-由单个 LangGraph 工作流负责编排。多 Agent 协作推迟到出现可度量的子问题、且该子问题足以证明其必要性时再引入。
-
-## Milestones
+## 里程碑
 
 ### M0：契约与渲染器 —— 已完成
 
-- [x] 共享组件清单。
-- [x] 页面、行为、条件和重复契约。
+- [x] 共享组件 Manifest。
+- [x] 页面、行为、条件和循环契约。
 - [x] 递归 Vue 渲染器。
-- [x] 前端和后端共同消费的示例页面。
-- [x] FastAPI 组件与校验 API。
+- [x] 前后端共同消费的示例页面。
+- [x] FastAPI 组件查询与校验接口。
 - [x] 后端测试和前端构建验证。
 
-验收：示例页面能从 JSON 渲染，且非法页面会被拒绝并给出节点级错误。
+验收结果：示例页面可以从 JSON 渲染，非法页面会被拒绝并给出节点级错误。
 
-### M1: 可视化编辑器
+### M1：可视化编辑器 —— 已完成
 
-- [ ] Catalog, canvas, and inspector shell.
-- [ ] Insert, move, nest, duplicate, and delete nodes.
-- [ ] Property editing generated from component manifests.
-- [ ] Undo, redo, autosave, and page snapshots.
+- [x] 组件库、画布与检查器界面。
+- [x] 插入、移动、嵌套、复制和删除节点。
+- [x] 根据组件 Manifest 自动生成属性编辑控件。
+- [x] 撤销、重做、自动保存和页面快照。
 
-Acceptance: a user can create and edit a complete page without writing code, then reload it without data loss.
+验收结果：用户可以完全不写代码创建和编辑页面，刷新后数据不会丢失。
 
-### M2: Behavior runtime
+### M2：行为运行时
 
-- [ ] Page state and data bindings.
-- [ ] `setState`, `request`, `navigate`, `showToast`, and `openModal`.
-- [ ] Conditions, repeat bindings, and transition presets.
-- [ ] Event and execution log inspector.
+- [ ] 页面状态与数据绑定。
+- [ ] `setState`、`request`、`navigate`、`showToast` 和 `openModal` 动作。
+- [ ] 条件渲染、循环绑定和过渡动画预设。
+- [ ] 事件与执行日志检查器。
 
-Acceptance: the sample search form updates state, performs a mocked request, and displays filtered results.
+验收标准：示例搜索表单可以更新状态、执行模拟请求，并展示筛选结果。
 
-### M3: Agent generation
+### M3：Agent 生成
 
-- [ ] LangGraph orchestration with component-search tools.
-- [ ] Page planning and patch generation.
-- [ ] Schema validation and bounded automatic repair.
-- [ ] Diff preview and human approval.
-- [ ] Run streaming through SSE.
+- [ ] 使用组件检索工具的 LangGraph 编排。
+- [ ] 页面规划与补丁生成。
+- [ ] Schema 校验与有限次数自动修复。
+- [ ] Diff 预览与人工确认。
+- [ ] 通过 SSE 流式展示执行过程。
 
-Acceptance: natural-language changes produce minimal patches that apply without changing unrelated nodes.
+验收标准：自然语言修改可以生成最小补丁，并且不会改变无关节点。
 
-### M4: Persistence
+### M4：持久化
 
-- [ ] MySQL projects, pages, component versions, and run records.
-- [ ] Redis run state, cancellation, idempotency, and stream delivery.
-- [ ] Version history and rollback.
+- [ ] 使用 MySQL 保存项目、页面、组件版本和运行记录。
+- [ ] 使用 Redis 保存运行状态、取消、幂等控制和消息流。
+- [ ] 页面版本历史与回滚。
 
-Acceptance: interrupted runs are visible and recoverable, and every applied page change has a durable version.
+验收标准：中断的运行可以被查看和恢复，每次应用到页面的修改都有持久版本。
 
-### M5: Code output and custom components
+### M5：代码输出与自定义组件
 
-- [ ] Deterministic Vue project export.
-- [ ] Generated custom Vue component workflow.
-- [ ] Dependency allowlist, Vue compilation, and type/build validation.
-- [ ] Isolated preview execution.
+- [ ] 确定性的 Vue 项目导出。
+- [ ] Agent 生成自定义 Vue 组件的工作流。
+- [ ] 依赖白名单、Vue 编译、类型检查与构建校验。
+- [ ] 隔离预览执行。
 
-Acceptance: an exported project builds and runs; generated custom components cannot access host credentials or arbitrary network APIs.
+验收标准：导出的项目可以构建并运行；生成组件不能访问宿主凭证或任意网络接口。
 
-### M6: Memory and evaluation
+### M6：记忆与评测
 
-- [ ] Project-scoped task summaries and user preferences.
-- [ ] Memory retrieval, deduplication, compression, and expiry.
-- [ ] Golden prompt set and generation metrics.
-- [ ] Failure and regression reports.
+- [ ] 项目级任务总结和用户偏好。
+- [ ] 记忆检索、去重、压缩和过期清理。
+- [ ] 黄金提示词集合与生成指标。
+- [ ] 失败案例和回归报告。
 
-Acceptance: memory improves repeat-task success without overriding current constraints, and the golden set can detect regressions.
+验收标准：记忆能够提升重复任务的成功率，同时不能覆盖当前约束；黄金集可以发现回归。
 
-### M7: 可选的多 Agent 评审
+### M7：可选的多 Agent 评审
+
 - [ ] 自定义组件生成子图。
 - [ ] 基于截图的视觉评审器。
 - [ ] 对照单 Agent 基线，度量质量、延迟和成本。
 
-Entry condition: deterministic validation and the single-graph workflow are already stable.
+进入条件：确定性校验和单 Graph 工作流已经稳定。
 
-## Working rules
+## 开发规则
 
-- Every milestone ends with automated checks and a manual acceptance path.
-- Agent output is untrusted until schema, component, and build validation pass.
-- New abstractions require a current caller and a measured problem.
-- Security boundaries are not deferred until after code execution works.
+- 每个里程碑结束时都必须有自动化检查和人工验收路径。
+- Agent 输出在通过 Schema、组件和构建校验之前都视为不可信。
+- 新抽象必须存在当前调用方，并且针对已经度量过的问题。
+- 安全边界不能推迟到代码执行功能完成之后。
 

@@ -50,7 +50,14 @@ export interface PageDocument {
 export interface ComponentProp {
   name: string;
   label: string;
-  type: "string" | "textarea" | "number" | "color" | "select" | "json";
+  type:
+    | "string"
+    | "textarea"
+    | "number"
+    | "boolean"
+    | "color"
+    | "select"
+    | "json";
   default: unknown;
   options?: string[];
 }
