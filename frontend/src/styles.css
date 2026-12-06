@@ -671,6 +671,25 @@ input:focus-visible {
   scrollbar-width: thin;
 }
 
+.canvas-stage--dragging {
+  box-shadow: inset 0 0 0 3px rgba(46, 89, 229, 0.24);
+}
+
+.canvas-drop-hint {
+  position: sticky;
+  z-index: 12;
+  top: 0;
+  width: fit-content;
+  margin: 0 auto -24px;
+  padding: 7px 10px;
+  color: #fff;
+  background: var(--cobalt);
+  border: 1px solid var(--cobalt-dark);
+  box-shadow: 0 5px 16px rgba(25, 59, 159, 0.22);
+  font-size: 9px;
+  pointer-events: none;
+}
+
 .page-frame {
   width: min(100%, 960px);
   flex: 0 0 auto;

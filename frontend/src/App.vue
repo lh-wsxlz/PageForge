@@ -244,6 +244,30 @@ function handleNodeDrop(event: DragEvent, targetId: string): void {
   dropAt(targetId, position);
 }
 
+function handleCanvasDragOver(event: DragEvent): void {
+  if (
+    viewMode.value !== "edit" ||
+    !canDropAt(page.value.root.id, "inside")
+  ) {
+    return;
+  }
+
+  event.preventDefault();
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect =
+      dragging.value?.type === "catalog" ? "copy" : "move";
+  }
+  dropTarget.value = { nodeId: page.value.root.id, position: "inside" };
+}
+
+function handleCanvasDrop(event: DragEvent): void {
+  if (viewMode.value !== "edit") {
+    return;
+  }
+  event.preventDefault();
+  dropAt(page.value.root.id, "inside");
+}
+
 function openContextMenu(event: MouseEvent, nodeId: string): void {
   selectNode(nodeId);
   contextMenu.value = {
@@ -566,7 +590,15 @@ onBeforeUnmount(() => {
             <span v-for="mark in verticalRulers" :key="mark">{{ mark }}</span>
           </div>
 
-          <div class="canvas-stage">
+          <div
+            class="canvas-stage"
+            :class="{ 'canvas-stage--dragging': Boolean(dragging) }"
+            @dragover="handleCanvasDragOver"
+            @drop="handleCanvasDrop"
+          >
+            <div v-if="dragging" class="canvas-drop-hint">
+              放到已有节点内部，或放在页面空白区域追加
+            </div>
             <article v-if="viewMode !== 'schema'" class="page-frame">
               <div class="frame-meta">
                 <span>{{ viewMode === "run" ? "运行预览" : "页面画布" }}</span>
