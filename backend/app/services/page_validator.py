@@ -9,7 +9,10 @@ from app.schemas.page import (
     ValidationIssue,
     ValidationResult,
 )
-from app.services.component_registry import load_component_manifests
+from app.services.component_registry import (
+    load_component_manifests,
+    load_component_presets,
+)
 
 
 def walk_nodes(node: ComponentNode, path: str = "root") -> Iterator[tuple[str, ComponentNode]]:
@@ -21,6 +24,7 @@ def walk_nodes(node: ComponentNode, path: str = "root") -> Iterator[tuple[str, C
 class PageValidator:
     def __init__(self) -> None:
         self._manifests: dict[str, dict[str, Any]] = load_component_manifests()
+        self._presets: dict[str, dict[str, Any]] = load_component_presets()
 
     def validate(self, page: PageDocument) -> ValidationResult:
         issues: list[ValidationIssue] = []
@@ -35,12 +39,12 @@ class PageValidator:
                 )
             )
 
-        if page.root.component != "Page":
+        if page.root.component_id != "layout.page":
             issues.append(
                 ValidationIssue(
                     code="invalid_root",
                     path="root",
-                    message="The page root component must be Page.",
+                    message="The page root component must be layout.page.",
                 )
             )
 
@@ -56,25 +60,46 @@ class PageValidator:
             else:
                 nodes[node.id] = node
 
-            manifest = self._manifests.get(node.component)
+            manifest = self._manifests.get(node.component_id)
             if manifest is None:
                 issues.append(
                     ValidationIssue(
                         code="unknown_component",
-                        path=f"{path}.component",
-                        message=f"Component '{node.component}' is not registered.",
+                        path=f"{path}.componentId",
+                        message=(
+                            f"Component '{node.component_id}' is not registered."
+                        ),
                     )
                 )
                 continue
+
+            if node.component_version != manifest["version"]:
+                issues.append(
+                    ValidationIssue(
+                        code="unsupported_component_version",
+                        path=f"{path}.componentVersion",
+                        message=(
+                            f"Component '{node.component_id}' requires version "
+                            f"'{manifest['version']}', received "
+                            f"'{node.component_version}'."
+                        ),
+                    )
+                )
 
             if node.children and not manifest["acceptsChildren"]:
                 issues.append(
                     ValidationIssue(
                         code="children_not_allowed",
                         path=f"{path}.children",
-                        message=f"Component '{node.component}' does not accept children.",
+                        message=(
+                            f"Component '{node.component_id}' does not accept "
+                            "children."
+                        ),
                     )
                 )
+
+            self._validate_props(node, path, manifest, issues)
+            self._validate_preset(node, path, issues)
 
         for binding_key in page.behaviors.bindings:
             node_id, separator, prop_name = binding_key.partition(".")
@@ -103,7 +128,7 @@ class PageValidator:
                 )
                 continue
 
-            manifest = self._manifests.get(node.component, {})
+            manifest = self._manifests.get(node.component_id, {})
             prop_names = {
                 prop["name"] for prop in manifest.get("props", [])
             }
@@ -113,7 +138,7 @@ class PageValidator:
                         code="unsupported_binding_prop",
                         path=path,
                         message=(
-                            f"Component '{node.component}' does not expose "
+                            f"Component '{node.component_id}' does not expose "
                             f"the '{prop_name}' property."
                         ),
                     )
@@ -143,18 +168,131 @@ class PageValidator:
                 )
                 continue
 
-            manifest = self._manifests.get(node.component, {})
+            manifest = self._manifests.get(node.component_id, {})
             if event_name not in manifest.get("events", []):
                 issues.append(
                     ValidationIssue(
                         code="unsupported_event",
                         path=path,
                         message=(
-                            f"Component '{node.component}' does not expose "
+                            f"Component '{node.component_id}' does not expose "
                             f"the '{event_name}' event."
                         ),
                     )
                 )
 
         return ValidationResult(valid=not issues, issues=issues)
+
+    def _validate_props(
+        self,
+        node: ComponentNode,
+        path: str,
+        manifest: dict[str, Any],
+        issues: list[ValidationIssue],
+    ) -> None:
+        definitions = {
+            prop["name"]: prop
+            for prop in manifest.get("props", [])
+        }
+        for prop_name, value in node.props.items():
+            definition = definitions.get(prop_name)
+            if definition is None:
+                issues.append(
+                    ValidationIssue(
+                        code="unsupported_prop",
+                        path=f"{path}.props.{prop_name}",
+                        message=(
+                            f"Component '{node.component_id}' does not expose "
+                            f"the '{prop_name}' property."
+                        ),
+                    )
+                )
+                continue
+
+            prop_type = definition["type"]
+            valid = True
+            if prop_type == "boolean":
+                valid = isinstance(value, bool)
+            elif prop_type == "number":
+                valid = isinstance(value, (int, float)) and not isinstance(
+                    value, bool
+                )
+            elif prop_type in {"string", "textarea", "color"}:
+                valid = isinstance(value, str)
+            elif prop_type == "select":
+                valid = value in definition.get("options", [])
+
+            if not valid:
+                issues.append(
+                    ValidationIssue(
+                        code="invalid_prop_value",
+                        path=f"{path}.props.{prop_name}",
+                        message=(
+                            f"Property '{prop_name}' has an invalid value for "
+                            f"type '{prop_type}'."
+                        ),
+                    )
+                )
+
+    def _validate_preset(
+        self,
+        node: ComponentNode,
+        path: str,
+        issues: list[ValidationIssue],
+    ) -> None:
+        if not node.preset_id and not node.preset_version:
+            return
+        if not node.preset_id or not node.preset_version:
+            issues.append(
+                ValidationIssue(
+                    code="incomplete_preset_reference",
+                    path=f"{path}.presetId",
+                    message=(
+                        "presetId and presetVersion must be provided together."
+                    ),
+                )
+            )
+            return
+
+        preset = self._presets.get(node.preset_id)
+        if preset is None:
+            if node.preset_id.startswith("preset.custom."):
+                return
+            issues.append(
+                ValidationIssue(
+                    code="unknown_component_preset",
+                    path=f"{path}.presetId",
+                    message=f"Component preset '{node.preset_id}' is not registered.",
+                )
+            )
+            return
+
+        if preset["version"] != node.preset_version:
+            issues.append(
+                ValidationIssue(
+                    code="unsupported_preset_version",
+                    path=f"{path}.presetVersion",
+                    message=(
+                        f"Component preset '{node.preset_id}' requires version "
+                        f"'{preset['version']}', received "
+                        f"'{node.preset_version}'."
+                    ),
+                )
+            )
+
+        if (
+            preset["componentId"] != node.component_id
+            or preset["componentVersion"] != node.component_version
+        ):
+            issues.append(
+                ValidationIssue(
+                    code="preset_component_mismatch",
+                    path=f"{path}.presetId",
+                    message=(
+                        f"Preset '{node.preset_id}' targets component "
+                        f"'{preset['componentId']}' version "
+                        f"'{preset['componentVersion']}'."
+                    ),
+                )
+            )
 

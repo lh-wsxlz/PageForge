@@ -1,7 +1,13 @@
 import json
 
+import pytest
+from pydantic import ValidationError
+
 from app.schemas.page import PageDocument
-from app.services.component_registry import EXAMPLE_PAGE_PATH
+from app.services.component_registry import (
+    EXAMPLE_PAGE_PATH,
+    search_component_presets,
+)
 from app.services.page_validator import PageValidator
 
 
@@ -29,12 +35,60 @@ def test_duplicate_node_id_is_rejected() -> None:
 
 def test_unknown_component_is_rejected() -> None:
     page = load_page()
-    page.root.children[0].component = "UnknownWidget"
+    page.root.children[0].component_id = "unknown.widget"
 
     result = PageValidator().validate(page)
 
     assert not result.valid
     assert any(issue.code == "unknown_component" for issue in result.issues)
+
+
+def test_unsupported_component_version_is_rejected() -> None:
+    page = load_page()
+    page.root.children[0].component_version = "9.9.9"
+
+    result = PageValidator().validate(page)
+
+    assert not result.valid
+    assert any(
+        issue.code == "unsupported_component_version"
+        for issue in result.issues
+    )
+
+
+def test_unknown_component_preset_is_rejected() -> None:
+    page = load_page()
+    search_button = page.root.children[1].children[0].children[0].children[1]
+    search_button.preset_id = "preset.missing"
+    search_button.preset_version = "1.0.0"
+
+    result = PageValidator().validate(page)
+
+    assert not result.valid
+    assert any(
+        issue.code == "unknown_component_preset"
+        for issue in result.issues
+    )
+
+
+def test_local_custom_preset_reference_is_allowed() -> None:
+    page = load_page()
+    page.root.children[0].children[1].preset_id = "preset.custom.local"
+    page.root.children[0].children[1].preset_version = "1.0.0"
+
+    result = PageValidator().validate(page)
+
+    assert result.valid
+
+
+def test_unsupported_prop_is_rejected() -> None:
+    page = load_page()
+    page.root.children[0].children[1].props["aria-label"] = "状态"
+
+    result = PageValidator().validate(page)
+
+    assert not result.valid
+    assert any(issue.code == "unsupported_prop" for issue in result.issues)
 
 
 def test_unsupported_component_event_is_rejected() -> None:
@@ -57,4 +111,26 @@ def test_invalid_binding_property_is_rejected() -> None:
     assert any(
         issue.code == "unsupported_binding_prop" for issue in result.issues
     )
+
+
+def test_deferred_code_cannot_be_enabled() -> None:
+    raw = json.loads(EXAMPLE_PAGE_PATH.read_text(encoding="utf-8"))
+    raw["root"]["extensions"] = [
+        {
+            "language": "vue",
+            "source": "<script>alert(1)</script>",
+            "enabled": True,
+        }
+    ]
+
+    with pytest.raises(ValidationError):
+        PageDocument.model_validate(raw)
+
+
+def test_component_presets_are_searchable() -> None:
+    matches = search_component_presets("搜索 输入")
+
+    assert "preset.form.search-input" in {
+        preset["id"] for preset in matches
+    }
 

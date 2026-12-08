@@ -12,12 +12,13 @@ import {
 
 function node(
   id: string,
-  component: string,
+  componentId: string,
   children: ComponentNode[] = [],
 ): ComponentNode {
   return {
     id,
-    component,
+    componentId,
+    componentVersion: "1.0.0",
     props: {},
     style: {},
     children,
@@ -25,23 +26,31 @@ function node(
 }
 
 function acceptsChildren(target: ComponentNode): boolean {
-  return ["Page", "Row", "Column", "Card"].includes(target.component);
+  return ["layout.page", "layout.row", "layout.column", "content.card"].includes(
+    target.componentId,
+  );
 }
 
 describe("page operations", () => {
   it("inserts a component inside a container", () => {
-    const root = node("page", "Page", [node("row", "Row")]);
+    const root = node("page", "layout.page", [node("row", "layout.row")]);
 
     expect(
-      insertNode(root, "row", "inside", node("text", "Text"), acceptsChildren),
+      insertNode(
+        root,
+        "row",
+        "inside",
+        node("text", "content.text"),
+        acceptsChildren,
+      ),
     ).toBe(true);
     expect(findNode(root, "row")?.children[0].id).toBe("text");
   });
 
   it("moves a node into another container", () => {
     const root = node("page", "Page", [
-      node("row_a", "Row", [node("button", "Button")]),
-      node("row_b", "Row"),
+      node("row_a", "layout.row", [node("button", "action.button")]),
+      node("row_b", "layout.row"),
     ]);
 
     expect(
@@ -53,7 +62,7 @@ describe("page operations", () => {
 
   it("rejects moving a container into its own descendant", () => {
     const root = node("page", "Page", [
-      node("row", "Row", [node("column", "Column")]),
+      node("row", "layout.row", [node("column", "layout.column")]),
     ]);
 
     expect(
@@ -63,7 +72,7 @@ describe("page operations", () => {
 
   it("duplicates a subtree with fresh node ids", () => {
     const root = node("page", "Page", [
-      node("card", "Card", [node("text", "Text")]),
+      node("card", "content.card", [node("text", "content.text")]),
     ]);
     let sequence = 0;
     const makeId = (componentName: string) =>
@@ -71,20 +80,20 @@ describe("page operations", () => {
 
     const duplicateId = duplicateNode(root, "card", makeId);
 
-    expect(duplicateId).toBe("card_1");
-    expect(root.children[1].children[0].id).toBe("text_2");
+    expect(duplicateId).toBe("content.card_1");
+    expect(root.children[1].children[0].id).toBe("content.text_2");
   });
 
   it("clones nested ids without sharing child references", () => {
-    const source = node("card", "Card", [node("text", "Text")]);
+    const source = node("card", "content.card", [node("text", "content.text")]);
     let sequence = 0;
     const clone = cloneNodeWithNewIds(
       source,
       (componentName) => `${componentName.toLowerCase()}_${++sequence}`,
     );
 
-    expect(clone.id).toBe("card_1");
-    expect(clone.children[0].id).toBe("text_2");
+    expect(clone.id).toBe("content.card_1");
+    expect(clone.children[0].id).toBe("content.text_2");
     expect(clone.children).not.toBe(source.children);
   });
 });

@@ -6,6 +6,7 @@ import {
   matchesCondition,
   setValueAtPath,
 } from "@/runtime/expression";
+import { resolveComponentProps } from "@/registry/components";
 import type {
   ActionSpec,
   ComponentNode,
@@ -74,7 +75,7 @@ export function usePageRuntime(page: Ref<PageDocument>) {
     node: ComponentNode,
     scope: RuntimeScope = {},
   ): Record<string, unknown> {
-    const resolved = { ...node.props };
+    const resolved = resolveComponentProps(node);
     const bindings = page.value.behaviors.bindings ?? {};
     for (const [key, expression] of Object.entries(bindings)) {
       const [nodeId, ...propParts] = key.split(".");

@@ -200,7 +200,7 @@ export function cloneNodeWithNewIds(
   const source = JSON.parse(JSON.stringify(node)) as ComponentNode;
   return {
     ...source,
-    id: makeId(node.component),
+    id: makeId(node.componentId),
     children: node.children.map((child) => cloneNodeWithNewIds(child, makeId)),
   };
 }

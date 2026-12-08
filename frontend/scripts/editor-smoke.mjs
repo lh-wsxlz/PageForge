@@ -35,10 +35,12 @@ try {
   await buttonAsset.dragTo(card);
   await page.waitForTimeout(500);
 
-  const selectedButton = page.locator(".node--selected[data-component='Button']");
+  const selectedButton = page.locator(
+    ".node--selected[data-component='action.button']",
+  );
   await selectedButton.waitFor({ timeout: 5000 });
   assert(
-    (await page.locator('[data-component="Button"]').count()) >= 2,
+    (await page.locator('[data-component="action.button"]').count()) >= 2,
     "Dragging a Button into the page did not add a node.",
   );
 
@@ -61,7 +63,7 @@ try {
   await selectedButton.click({ button: "right" });
   await page.getByRole("menuitem", { name: "复制节点" }).click();
   assert(
-    (await page.locator('[data-component="Button"]').count()) >= 3,
+    (await page.locator('[data-component="action.button"]').count()) >= 3,
     "Duplicating a node did not add a second copy.",
   );
 
@@ -102,8 +104,85 @@ try {
     "The empty-result condition did not replace the table rows.",
   );
 
+  await page.getByRole("button", { name: "编辑画布" }).click();
+  await page.getByRole("tab", { name: "预设" }).click();
+  const searchInputPreset = page
+    .locator(".preset-card")
+    .filter({ hasText: "搜索输入框" })
+    .first();
+  await searchInputPreset.dragTo(card);
+  await page.waitForTimeout(400);
+  assert(
+    (await page.locator('[data-component="form.input"]').count()) >= 2,
+    "Dragging a component preset did not add a new instance.",
+  );
+
+  const radiusField = page
+    .locator(".style-field")
+    .filter({ hasText: "圆角" })
+    .locator("input");
+  await radiusField.fill("18px");
+  await radiusField.press("Tab");
+  await page.waitForTimeout(350);
+
+  await page.getByRole("button", { name: "从当前实例新建" }).click();
+  await page.getByPlaceholder("例如：订单筛选栏").fill("E2E 搜索框");
+  await page.getByRole("button", { name: "创建预设" }).click();
+  const createdPreset = page
+    .locator(".preset-card")
+    .filter({ hasText: "E2E 搜索框" });
+  await createdPreset.waitFor();
+  await createdPreset.getByRole("button", { name: "编辑" }).click();
+  await page
+    .getByPlaceholder("说明这个预设适合表达什么内容")
+    .fill("更新后的 E2E 预设说明");
+  await page.getByRole("button", { name: "保存预设" }).click();
+  await page.getByText("更新后的 E2E 预设说明").waitFor();
+
+  const resizeHandle = page.locator(".node-resize-handle");
+  const resizeBox = await resizeHandle.boundingBox();
+  assert(Boolean(resizeBox), "The selected node resize handle is not visible.");
+  await page.mouse.move(
+    resizeBox.x + resizeBox.width / 2,
+    resizeBox.y + resizeBox.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    resizeBox.x + resizeBox.width / 2 + 36,
+    resizeBox.y + resizeBox.height / 2 + 20,
+    { steps: 5 },
+  );
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+
+  const presetInstance = await page.evaluate(() => {
+    const pageData = JSON.parse(
+      localStorage.getItem("pageforge.page.v2") ?? "{}",
+    );
+    const nodes = [];
+    const visit = (node) => {
+      nodes.push(node);
+      node?.children?.forEach(visit);
+    };
+    visit(pageData.root);
+    return nodes.find(
+      (node) =>
+        node.componentId === "form.input" &&
+        node.displayName === "搜索输入框",
+    );
+  });
+  assert(
+    presetInstance?.style?.border?.radius === "18px",
+    "The style inspector did not persist the instance border radius.",
+  );
+  assert(
+    /px$/.test(presetInstance?.style?.size?.width ?? "") &&
+      /px$/.test(presetInstance?.style?.size?.height ?? ""),
+    "Dragging the resize handle did not persist width and height styles.",
+  );
+
   console.log(
-    "E2E smoke passed: editor operations, autosave reload, runtime search, binding and condition rendering.",
+    "E2E smoke passed: editor operations, presets, visual styles, resize, autosave, runtime and bindings.",
   );
 } finally {
   await browser.close();

@@ -1,19 +1,38 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+} from "vue";
 
 import samplePageJson from "@contracts/examples/welcome-page.json";
 
 import NodeContextMenu from "@/components/NodeContextMenu.vue";
 import PageRenderer from "@/components/PageRenderer.vue";
+import PresetEditorModal from "@/components/PresetEditorModal.vue";
 import PropertyField from "@/components/PropertyField.vue";
+import StyleInspector from "@/components/StyleInspector.vue";
 import { usePageEditor } from "@/editor/usePageEditor";
 import { findNodeLocation } from "@/editor/pageOperations";
-import { componentManifests } from "@/registry/components";
+import {
+  allComponentPresets,
+  componentById,
+  componentManifests,
+  getComponentDefinition,
+  getNodeShortName,
+  getNodeTypeLabel,
+  removeComponentPreset,
+  upsertComponentPreset,
+} from "@/registry/components";
 import { usePageRuntime } from "@/runtime/usePageRuntime";
 import type {
   ComponentManifest,
   ComponentNode,
   ComponentProp,
+  ComponentPreset,
   PageDocument,
 } from "@/types/page";
 
@@ -33,9 +52,14 @@ const {
   removeExistingNode,
   moveExistingSibling,
   updateNodeProp,
+  updateNodeDisplayName,
+  updateNodeStyle,
+  updateNodeSize,
+  detachPreset,
   canDropAt,
   dropPositionFor,
   beginCatalogDrag,
+  beginPresetDrag,
   beginNodeDrag,
   clearDrag,
   dropAt,
@@ -57,9 +81,17 @@ const {
 } = pageRuntime;
 
 const viewMode = ref<"edit" | "run" | "schema">("edit");
+const assetMode = ref<"components" | "presets">("components");
 const catalogQuery = ref("");
 const snapshotOpen = ref(false);
 const contextMenu = ref<{ nodeId: string; x: number; y: number } | null>(null);
+const presetModal = ref<{
+  preset?: ComponentPreset;
+  sourceNode?: ComponentNode;
+  component?: ComponentManifest;
+} | null>(null);
+const resizeHandlePosition = ref<{ left: number; top: number } | null>(null);
+const resizing = ref(false);
 
 const categoryLabels: Record<string, string> = {
   layout: "布局",
@@ -108,9 +140,10 @@ function findNodePath(nodeId: string): ComponentNode[] {
 
 const selectedPath = computed(() => findNodePath(selectedId.value));
 const selectedManifest = computed(() =>
-  componentManifests.find(
-    (component) => component.name === selectedNode.value.component,
-  ),
+  componentById.get(selectedNode.value.componentId),
+);
+const selectedComponent = computed(() =>
+  getComponentDefinition(selectedNode.value),
 );
 const eventCount = computed(
   () => Object.values(page.value.behaviors.events).flat().length,
@@ -128,6 +161,27 @@ const filteredComponents = computed(() => {
 
   return componentManifests.filter((component) =>
     `${component.name} ${component.title} ${component.description}`
+      .toLocaleLowerCase()
+      .includes(query),
+  );
+});
+
+const filteredPresets = computed(() => {
+  const query = catalogQuery.value.trim().toLocaleLowerCase();
+  const presets = allComponentPresets.value;
+  if (!query) {
+    return presets;
+  }
+
+  return presets.filter((preset) =>
+    [
+      preset.title,
+      preset.description,
+      ...preset.tags,
+      ...preset.useCases,
+      componentById.get(preset.componentId)?.title ?? "",
+    ]
+      .join(" ")
       .toLocaleLowerCase()
       .includes(query),
   );
@@ -186,8 +240,13 @@ const contextCanMoveDown = computed(() => {
   );
 });
 
-function iconFor(componentName: string): string {
-  return componentGlyphs[componentName] ?? "◇";
+function iconFor(componentId: string): string {
+  const componentName = componentById.get(componentId)?.name;
+  return componentName ? componentGlyphs[componentName] ?? "◇" : "◇";
+}
+
+function componentTitle(componentId: string): string {
+  return componentById.get(componentId)?.title ?? componentId;
 }
 
 function propertyValue(property: ComponentProp): unknown {
@@ -203,6 +262,18 @@ function updateProperty(property: ComponentProp, value: unknown): void {
   );
 }
 
+function updateSelectedDisplayName(value: string): void {
+  updateNodeDisplayName(selectedNode.value.id, value);
+}
+
+function updateSelectedStyle(
+  path: string[],
+  value: unknown,
+  label: string,
+): void {
+  updateNodeStyle(selectedNode.value.id, path, value, label);
+}
+
 function handleCatalogDragStart(
   event: DragEvent,
   component: ComponentManifest,
@@ -211,7 +282,18 @@ function handleCatalogDragStart(
     event.preventDefault();
     return;
   }
-  beginCatalogDrag(component.name, event);
+  beginCatalogDrag(component.id, event);
+}
+
+function handlePresetDragStart(
+  event: DragEvent,
+  preset: ComponentPreset,
+): void {
+  if (viewMode.value !== "edit") {
+    event.preventDefault();
+    return;
+  }
+  beginPresetDrag(preset.id, event);
 }
 
 function handleNodeDragStart(event: DragEvent, nodeId: string): void {
@@ -231,7 +313,7 @@ function handleNodeDragOver(event: DragEvent, targetId: string): void {
   event.preventDefault();
   if (event.dataTransfer) {
     event.dataTransfer.dropEffect =
-      dragging.value?.type === "catalog" ? "copy" : "move";
+      dragging.value?.type === "node" ? "move" : "copy";
   }
   dropTarget.value = { nodeId: targetId, position };
 }
@@ -255,7 +337,7 @@ function handleCanvasDragOver(event: DragEvent): void {
   event.preventDefault();
   if (event.dataTransfer) {
     event.dataTransfer.dropEffect =
-      dragging.value?.type === "catalog" ? "copy" : "move";
+      dragging.value?.type === "node" ? "move" : "copy";
   }
   dropTarget.value = { nodeId: page.value.root.id, position: "inside" };
 }
@@ -293,6 +375,107 @@ function runCurrentContextAction(action: (nodeId: string) => void): void {
 function restoreAndClose(snapshotId: string): void {
   restoreSnapshot(snapshotId);
   snapshotOpen.value = false;
+}
+
+function openCreatePreset(): void {
+  if (selectedNode.value.id === page.value.root.id) {
+    return;
+  }
+  presetModal.value = {
+    sourceNode: selectedNode.value,
+    component: selectedComponent.value,
+  };
+}
+
+function openEditPreset(preset: ComponentPreset): void {
+  presetModal.value = {
+    preset,
+    sourceNode:
+      selectedNode.value.componentId === preset.componentId
+        ? selectedNode.value
+        : undefined,
+    component: componentById.get(preset.componentId),
+  };
+}
+
+function savePreset(preset: ComponentPreset): void {
+  upsertComponentPreset(preset);
+  presetModal.value = null;
+}
+
+function deletePreset(preset: ComponentPreset): void {
+  const confirmed = window.confirm(
+    `删除预设“${preset.title}”？已放入页面的实例不会删除。`,
+  );
+  if (confirmed) {
+    detachPreset(preset.id);
+    removeComponentPreset(preset.id);
+  }
+}
+
+function updateResizeHandle(): void {
+  if (
+    viewMode.value !== "edit" ||
+    selectedNode.value.id === page.value.root.id
+  ) {
+    resizeHandlePosition.value = null;
+    return;
+  }
+  const element = document.querySelector<HTMLElement>(
+    `[data-node-id="${CSS.escape(selectedNode.value.id)}"]`,
+  );
+  if (!element) {
+    resizeHandlePosition.value = null;
+    return;
+  }
+  const rect = element.getBoundingClientRect();
+  resizeHandlePosition.value = {
+    left: rect.right - 7,
+    top: rect.bottom - 7,
+  };
+}
+
+function startResize(event: PointerEvent): void {
+  if (
+    viewMode.value !== "edit" ||
+    selectedNode.value.id === page.value.root.id
+  ) {
+    return;
+  }
+  const element = document.querySelector<HTMLElement>(
+    `[data-node-id="${CSS.escape(selectedNode.value.id)}"]`,
+  );
+  if (!element) {
+    return;
+  }
+
+  event.preventDefault();
+  event.stopPropagation();
+  const rect = element.getBoundingClientRect();
+  const startX = event.clientX;
+  const startY = event.clientY;
+  const startWidth = rect.width;
+  const startHeight = rect.height;
+  const nodeId = selectedNode.value.id;
+  resizing.value = true;
+
+  const handleMove = (moveEvent: PointerEvent): void => {
+    const width = Math.max(80, startWidth + moveEvent.clientX - startX);
+    const height = Math.max(32, startHeight + moveEvent.clientY - startY);
+    updateNodeSize(nodeId, width, height);
+    void nextTick(updateResizeHandle);
+  };
+  const handleEnd = (): void => {
+    resizing.value = false;
+    window.removeEventListener("pointermove", handleMove);
+    window.removeEventListener("pointerup", handleEnd);
+    window.removeEventListener("pointercancel", handleEnd);
+    void nextTick(updateResizeHandle);
+  };
+
+  window.addEventListener("pointermove", handleMove);
+  window.addEventListener("pointerup", handleEnd, { once: true });
+  window.addEventListener("pointercancel", handleEnd, { once: true });
 }
 
 function formatSnapshotTime(isoTime: string): string {
@@ -339,6 +522,7 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
   if (event.key === "Escape") {
     closeContextMenu();
     snapshotOpen.value = false;
+    presetModal.value = null;
     closeToast();
     closeModal();
     return;
@@ -377,11 +561,24 @@ function handleGlobalPointerDown(event: PointerEvent): void {
 onMounted(() => {
   window.addEventListener("keydown", handleGlobalKeydown);
   window.addEventListener("pointerdown", handleGlobalPointerDown);
+  window.addEventListener("resize", updateResizeHandle);
+  window.addEventListener("scroll", updateResizeHandle, true);
+  void nextTick(updateResizeHandle);
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleGlobalKeydown);
   window.removeEventListener("pointerdown", handleGlobalPointerDown);
+  window.removeEventListener("resize", updateResizeHandle);
+  window.removeEventListener("scroll", updateResizeHandle, true);
 });
+
+watch(
+  () => [selectedId.value, viewMode.value, page.value] as const,
+  () => {
+    void nextTick(updateResizeHandle);
+  },
+  { deep: true, flush: "post" },
+);
 </script>
 
 <template>
@@ -416,13 +613,44 @@ onBeforeUnmount(() => {
         <div class="panel-title">
           <div>
             <span class="panel-kicker">组件资源</span>
-            <h2>拖入页面</h2>
+              <h2>
+                {{ assetMode === "components" ? "拖入组件" : "复用预设" }}
+              </h2>
           </div>
-          <span class="panel-count">{{ filteredComponents.length }}</span>
+            <span class="panel-count">
+              {{
+                assetMode === "components"
+                  ? filteredComponents.length
+                  : filteredPresets.length
+              }}
+            </span>
         </div>
 
+          <div class="asset-tabs" role="tablist" aria-label="组件资源类型">
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="assetMode === 'components'"
+              :class="{ active: assetMode === 'components' }"
+              @click="assetMode = 'components'"
+            >
+              组件
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="assetMode === 'presets'"
+              :class="{ active: assetMode === 'presets' }"
+              @click="assetMode = 'presets'"
+            >
+              预设
+            </button>
+          </div>
+
         <label class="search-field">
-          <span class="sr-only">搜索组件</span>
+            <span class="sr-only">
+              {{ assetMode === "components" ? "搜索组件" : "搜索预设" }}
+            </span>
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="11" cy="11" r="6"></circle>
             <path d="m16 16 4 4"></path>
@@ -430,64 +658,131 @@ onBeforeUnmount(() => {
           <input
             v-model="catalogQuery"
             type="search"
-            placeholder="搜索名称或用途"
+            :placeholder="
+              assetMode === 'components'
+                ? '搜索名称或用途'
+                : '搜索名称、标签或场景'
+            "
           />
         </label>
 
         <div class="catalog-scroll">
-          <section
-            v-for="group in catalogGroups"
-            :key="group.category"
-            class="catalog-group"
-          >
-            <div class="group-heading">
-              <span>{{ group.label }}</span>
-              <span>{{ group.components.length }}</span>
+          <template v-if="assetMode === 'components'">
+            <section
+              v-for="group in catalogGroups"
+              :key="group.category"
+              class="catalog-group"
+            >
+              <div class="group-heading">
+                <span>{{ group.label }}</span>
+                <span>{{ group.components.length }}</span>
+              </div>
+
+              <article
+                v-for="component in group.components"
+                :key="component.id"
+                class="catalog-item"
+                :class="{
+                  'catalog-item--fixed': component.id === 'layout.page',
+                  'catalog-item--dragging':
+                    dragging?.type === 'catalog' &&
+                    dragging.componentId === component.id,
+                }"
+                :draggable="
+                  viewMode === 'edit' && component.id !== 'layout.page'
+                "
+                @dragstart="handleCatalogDragStart($event, component)"
+                @dragend="clearDrag"
+              >
+                <span class="asset-glyph" aria-hidden="true">
+                  {{ iconFor(component.id) }}
+                </span>
+                <span class="asset-copy">
+                  <strong>{{ component.title }}</strong>
+                  <span>{{ component.description }}</span>
+                </span>
+                <span class="asset-kind">
+                  {{
+                    component.id === "layout.page"
+                      ? "根节点"
+                      : component.acceptsChildren
+                        ? "容器"
+                        : "原子"
+                  }}
+                </span>
+              </article>
+            </section>
+
+            <p v-if="catalogGroups.length === 0" class="catalog-empty">
+              没有匹配的组件。换一个名称，或清空搜索。
+            </p>
+          </template>
+
+          <template v-else>
+            <div class="preset-toolbar">
+              <p>预设保存组件属性与样式，可直接拖入画布。</p>
+              <button
+                type="button"
+                :disabled="selectedNode.id === page.root.id"
+                @click="openCreatePreset"
+              >
+                从当前实例新建
+              </button>
             </div>
 
             <article
-              v-for="component in group.components"
-              :key="component.name"
-              class="catalog-item"
+              v-for="preset in filteredPresets"
+              :key="preset.id"
+              class="preset-card"
               :class="{
-                'catalog-item--fixed': component.name === 'Page',
                 'catalog-item--dragging':
-                  dragging?.type === 'catalog' &&
-                  dragging.component === component.name,
+                  dragging?.type === 'preset' &&
+                  dragging.presetId === preset.id,
               }"
-              :draggable="
-                viewMode === 'edit' && component.name !== 'Page'
-              "
-              @dragstart="handleCatalogDragStart($event, component)"
+              :draggable="viewMode === 'edit'"
+              @dragstart="handlePresetDragStart($event, preset)"
               @dragend="clearDrag"
             >
-              <span class="asset-glyph" aria-hidden="true">
-                {{ iconFor(component.name) }}
-              </span>
-              <span class="asset-copy">
-                <strong>{{ component.title }}</strong>
-                <span>{{ component.description }}</span>
-              </span>
-              <span class="asset-kind">
-                {{
-                  component.name === "Page"
-                    ? "根节点"
-                    : component.acceptsChildren
-                      ? "容器"
-                      : "原子"
-                }}
-              </span>
+              <div class="preset-card__heading">
+                <span class="asset-glyph" aria-hidden="true">
+                  {{ iconFor(preset.componentId) }}
+                </span>
+                <div>
+                  <strong>{{ preset.title }}</strong>
+                  <span>{{ componentTitle(preset.componentId) }}</span>
+                </div>
+              </div>
+              <p>{{ preset.description }}</p>
+              <div class="preset-tags">
+                <span v-for="tag in preset.tags.slice(0, 3)" :key="tag">
+                  {{ tag }}
+                </span>
+              </div>
+              <div class="preset-card__actions">
+                <button type="button" @click.stop="openEditPreset(preset)">
+                  编辑
+                </button>
+                <button type="button" @click.stop="deletePreset(preset)">
+                  删除
+                </button>
+              </div>
             </article>
-          </section>
 
-          <p v-if="catalogGroups.length === 0" class="catalog-empty">
-            没有匹配的组件。换一个名称，或清空搜索。
-          </p>
+            <p v-if="filteredPresets.length === 0" class="catalog-empty">
+              没有匹配的预设。可以选择一个实例后从当前实例创建。
+            </p>
+          </template>
         </div>
 
         <div class="rail-footer">
           <span class="stage-tag">拖拽</span>
-          <p>拖到容器中部可嵌套；拖到边缘可调整顺序。</p>
+          <p>
+            {{
+              assetMode === "components"
+                ? "拖到容器中部可嵌套；拖到边缘可调整顺序。"
+                : "预设会带着属性和样式创建新实例。"
+            }}
+          </p>
         </div>
       </aside>
 
@@ -658,18 +953,18 @@ onBeforeUnmount(() => {
               v-for="(pathNode, index) in selectedPath"
               :key="pathNode.id"
             >
-              {{ pathNode.component }}
+              {{ getNodeShortName(pathNode) }}
               <b v-if="index < selectedPath.length - 1" aria-hidden="true">›</b>
             </span>
           </div>
 
           <div class="selected-title">
             <span class="selected-glyph" aria-hidden="true">
-              {{ iconFor(selectedNode.component) }}
+              {{ iconFor(selectedNode.componentId) }}
             </span>
             <div>
               <span>当前选择</span>
-              <h2>{{ selectedManifest?.title ?? selectedNode.component }}</h2>
+              <h2>{{ getNodeTypeLabel(selectedNode) }}</h2>
             </div>
           </div>
 
@@ -695,6 +990,12 @@ onBeforeUnmount(() => {
             这个组件没有可编辑属性。右键画布节点可以复制、移动或删除。
           </p>
         </section>
+
+        <StyleInspector
+          :node="selectedNode"
+          @update-display-name="updateSelectedDisplayName"
+          @update-style="updateSelectedStyle"
+        />
 
         <section class="inspector-block">
           <div class="block-heading">
@@ -763,11 +1064,33 @@ onBeforeUnmount(() => {
       </aside>
     </div>
 
+    <div
+      v-if="resizeHandlePosition && !resizing"
+      class="node-resize-handle"
+      :style="{
+        left: `${resizeHandlePosition.left}px`,
+        top: `${resizeHandlePosition.top}px`,
+      }"
+      title="拖动调整组件尺寸"
+      @pointerdown="startResize"
+    >
+      <span></span>
+    </div>
+
+    <PresetEditorModal
+      v-if="presetModal"
+      :preset="presetModal.preset"
+      :source-node="presetModal.sourceNode"
+      :component="presetModal.component"
+      @close="presetModal = null"
+      @save="savePreset"
+    />
+
     <NodeContextMenu
       v-if="contextMenu && contextNode"
       :x="contextMenu.x"
       :y="contextMenu.y"
-      :node-title="contextNode.component"
+      :node-title="getNodeTypeLabel(contextNode)"
       :can-move-up="contextCanMoveUp"
       :can-move-down="contextCanMoveDown"
       :can-duplicate="contextNode.id !== page.root.id"

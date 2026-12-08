@@ -6,6 +6,12 @@ import type {
   PageRuntimeApi,
   RuntimeScope,
 } from "@/runtime/usePageRuntime";
+import {
+  getNodeShortName,
+  resolveComponentProps,
+  resolveComponentStyle,
+} from "@/registry/components";
+import { structuredStyleToCss } from "@/styles/pageStyle";
 import type { ComponentNode } from "@/types/page";
 
 const props = defineProps<{
@@ -48,28 +54,37 @@ const tagByComponent: Record<string, string> = {
   Table: "div",
 };
 
-const tag = computed(() => tagByComponent[props.node.component] ?? "div");
+const componentName = computed(() => getNodeShortName(props.node));
+const tag = computed(() => tagByComponent[componentName.value] ?? "div");
 
 const resolvedProps = computed(
   () =>
     props.runtime?.resolveNodeProps(props.node, props.scope) ??
-    props.node.props,
+    resolveComponentProps(props.node),
 );
 
 const style = computed(() => {
-  const nextStyle: Record<string, string | number> = {
-    ...(props.node.style ?? {}),
-  };
+  const nextStyle = structuredStyleToCss(
+    resolveComponentStyle(props.node),
+  );
 
-  if (props.node.component === "Page") {
-    nextStyle.background = String(resolvedProps.value.background ?? "#fbfaf7");
+  if (componentName.value === "Page" && !nextStyle.backgroundColor) {
+    nextStyle.backgroundColor = String(
+      resolvedProps.value.background ?? "#fbfaf7",
+    );
   }
 
-  if (["Container", "Row", "Column"].includes(props.node.component)) {
-    nextStyle.padding =
-      props.node.component === "Container"
+  if (["Container", "Row", "Column"].includes(componentName.value)) {
+    nextStyle.padding ??=
+      componentName.value === "Container"
         ? String(resolvedProps.value.padding ?? "24px")
         : "0";
+  }
+  if (componentName.value === "Row" && !nextStyle.gap) {
+    nextStyle.gap = `${String(resolvedProps.value.gap ?? 16)}px`;
+  }
+  if (componentName.value === "Column" && !nextStyle.gap) {
+    nextStyle.gap = `${String(resolvedProps.value.gap ?? 12)}px`;
   }
 
   return nextStyle;
@@ -77,8 +92,8 @@ const style = computed(() => {
 
 const classes = computed(() => [
   "node",
-  `node--${props.node.component.toLowerCase()}`,
-  `node--${props.node.component.toLowerCase()}-${String(
+  `node--${componentName.value.toLowerCase()}`,
+  `node--${componentName.value.toLowerCase()}-${String(
     resolvedProps.value.variant ?? resolvedProps.value.tone ?? "default",
   )}`,
   {
@@ -91,11 +106,7 @@ const classes = computed(() => [
 ]);
 
 const attributes = computed(() => {
-  switch (props.node.component) {
-    case "Row":
-      return { style: { gap: `${String(resolvedProps.value.gap ?? 16)}px` } };
-    case "Column":
-      return { style: { gap: `${String(resolvedProps.value.gap ?? 12)}px` } };
+  switch (componentName.value) {
     case "Button":
       return {
         type: "button",
@@ -128,13 +139,13 @@ const tableRows = computed(() => {
 });
 
 const text = computed(() => {
-  if (props.node.component === "Text") {
+  if (componentName.value === "Text") {
     return String(resolvedProps.value.text ?? "");
   }
-  if (props.node.component === "Button") {
+  if (componentName.value === "Button") {
     return String(resolvedProps.value.text ?? "");
   }
-  if (props.node.component === "Badge") {
+  if (componentName.value === "Badge") {
     return String(resolvedProps.value.text ?? "");
   }
   return "";
@@ -146,7 +157,7 @@ function cell(row: Record<string, unknown>, key: unknown): string {
 
 function handleClick(): void {
   if (props.interactive) {
-    if (props.node.component === "Button") {
+    if (componentName.value === "Button") {
       emit("runtimeEvent", props.node.id, "click", {}, props.scope);
     }
     return;
@@ -179,9 +190,8 @@ function handleContextMenu(event: MouseEvent): void {
     :class="classes"
     :style="style"
     :data-node-id="node.id"
-    :data-component="node.component"
-    :data-transition="node.transition"
-    :draggable="editable && node.component !== 'Page'"
+    :data-component="node.componentId"
+    :draggable="editable && node.componentId !== 'layout.page'"
     @click.stop="handleClick"
     @input.stop="handleInput"
     @dragstart.stop="emit('dragStart', $event, node.id)"
@@ -190,7 +200,7 @@ function handleContextMenu(event: MouseEvent): void {
     @dragend.stop="emit('dragEnd')"
     @contextmenu.stop.prevent="handleContextMenu"
   >
-    <template v-if="node.component === 'Card'">
+    <template v-if="componentName === 'Card'">
       <header v-if="resolvedProps.title" class="node__card-header">
         <h2>{{ resolvedProps.title }}</h2>
         <p v-if="resolvedProps.description">{{ resolvedProps.description }}</p>
@@ -200,7 +210,7 @@ function handleContextMenu(event: MouseEvent): void {
       </div>
     </template>
 
-    <template v-else-if="node.component === 'Image'">
+    <template v-else-if="componentName === 'Image'">
       <img
         v-if="resolvedProps.src"
         :src="String(resolvedProps.src)"
@@ -209,7 +219,7 @@ function handleContextMenu(event: MouseEvent): void {
       <div v-else class="node__image-placeholder">IMAGE</div>
     </template>
 
-    <template v-else-if="node.component === 'Table'">
+    <template v-else-if="componentName === 'Table'">
       <table>
         <thead>
           <tr>

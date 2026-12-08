@@ -1,7 +1,9 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "components": [
     {
+      "id": "layout.page",
+      "version": "1.0.0",
       "name": "Page",
       "title": "页面",
       "description": "页面根容器，负责页面背景和整体内容区域。",
@@ -18,6 +20,8 @@
       ]
     },
     {
+      "id": "layout.container",
+      "version": "1.0.0",
       "name": "Container",
       "title": "容器",
       "description": "用于组织一组相关内容的通用容器。",
@@ -34,6 +38,8 @@
       ]
     },
     {
+      "id": "layout.row",
+      "version": "1.0.0",
       "name": "Row",
       "title": "横向布局",
       "description": "将子组件按水平方向排列。",
@@ -57,6 +63,8 @@
       ]
     },
     {
+      "id": "layout.column",
+      "version": "1.0.0",
       "name": "Column",
       "title": "纵向布局",
       "description": "将子组件按垂直方向排列。",
@@ -73,6 +81,8 @@
       ]
     },
     {
+      "id": "content.card",
+      "version": "1.0.0",
       "name": "Card",
       "title": "卡片",
       "description": "带标题和内容区域的内容卡片。",
@@ -95,6 +105,8 @@
       ]
     },
     {
+      "id": "content.text",
+      "version": "1.0.0",
       "name": "Text",
       "title": "文本",
       "description": "显示标题、正文或辅助说明。",
@@ -118,6 +130,8 @@
       ]
     },
     {
+      "id": "action.button",
+      "version": "1.0.0",
       "name": "Button",
       "title": "按钮",
       "description": "触发操作的基础按钮。",
@@ -147,6 +161,8 @@
       ]
     },
     {
+      "id": "form.input",
+      "version": "1.0.0",
       "name": "Input",
       "title": "输入框",
       "description": "接收单行文本输入。",
@@ -169,6 +185,8 @@
       ]
     },
     {
+      "id": "media.image",
+      "version": "1.0.0",
       "name": "Image",
       "title": "图片",
       "description": "展示图片资源。",
@@ -191,6 +209,8 @@
       ]
     },
     {
+      "id": "content.badge",
+      "version": "1.0.0",
       "name": "Badge",
       "title": "标签",
       "description": "显示状态或分类标签。",
@@ -214,6 +234,8 @@
       ]
     },
     {
+      "id": "data.table",
+      "version": "1.0.0",
       "name": "Table",
       "title": "表格",
       "description": "按列展示结构化数据。",
@@ -234,6 +256,161 @@
           "default": []
         }
       ]
+    }
+  ],
+  "presets": [
+    {
+      "id": "preset.action.primary-button",
+      "version": "1.0.0",
+      "componentId": "action.button",
+      "componentVersion": "1.0.0",
+      "title": "主要操作按钮",
+      "description": "用于提交、查询或确认等页面的首要操作。",
+      "tags": ["按钮", "主要操作", "提交", "确认"],
+      "useCases": ["表单提交", "搜索触发", "确认操作"],
+      "props": {
+        "text": "确认",
+        "variant": "primary"
+      },
+      "style": {
+        "border": {
+          "radius": "12px"
+        },
+        "shadow": {
+          "preset": "sm"
+        }
+      }
+    },
+    {
+      "id": "preset.action.secondary-button",
+      "version": "1.0.0",
+      "componentId": "action.button",
+      "componentVersion": "1.0.0",
+      "title": "次要操作按钮",
+      "description": "用于取消、返回或辅助性的低频操作。",
+      "tags": ["按钮", "次要操作", "取消", "返回"],
+      "useCases": ["取消编辑", "返回列表", "辅助操作"],
+      "props": {
+        "text": "取消",
+        "variant": "secondary"
+      },
+      "style": {
+        "border": {
+          "radius": "12px"
+        }
+      }
+    },
+    {
+      "id": "preset.form.search-input",
+      "version": "1.0.0",
+      "componentId": "form.input",
+      "componentVersion": "1.0.0",
+      "title": "搜索输入框",
+      "description": "带明确占位文字的搜索输入入口。",
+      "tags": ["搜索", "输入", "查询", "表单"],
+      "useCases": ["列表筛选", "关键词检索", "客户搜索"],
+      "props": {
+        "placeholder": "搜索关键词"
+      },
+      "style": {
+        "border": {
+          "width": "1px",
+          "style": "solid",
+          "color": "#d7dce2",
+          "radius": "10px"
+        },
+        "spacing": {
+          "padding": {
+            "top": "10px",
+            "right": "14px",
+            "bottom": "10px",
+            "left": "14px"
+          }
+        },
+        "size": {
+          "minWidth": "240px"
+        }
+      }
+    },
+    {
+      "id": "preset.layout.search-row",
+      "version": "1.0.0",
+      "componentId": "layout.row",
+      "componentVersion": "1.0.0",
+      "title": "搜索操作栏",
+      "description": "将搜索输入框和查询按钮排列为清晰的横向操作区。",
+      "tags": ["布局", "搜索", "工具栏", "表单"],
+      "useCases": ["订单查询", "列表筛选", "表单工具栏"],
+      "props": {
+        "gap": 12,
+        "align": "center"
+      },
+      "style": {
+        "spacing": {
+          "gap": "12px",
+          "margin": {
+            "bottom": "18px"
+          }
+        },
+        "layout": {
+          "wrap": "wrap"
+        }
+      }
+    },
+    {
+      "id": "preset.content.info-card",
+      "version": "1.0.0",
+      "componentId": "content.card",
+      "componentVersion": "1.0.0",
+      "title": "信息卡片",
+      "description": "适合承载摘要、指标或一组相关内容的白色卡片。",
+      "tags": ["卡片", "信息", "摘要", "容器"],
+      "useCases": ["订单概览", "数据摘要", "内容分组"],
+      "props": {
+        "title": "信息概览",
+        "description": "补充说明这段内容的用途。"
+      },
+      "style": {
+        "background": {
+          "color": "#ffffff"
+        },
+        "border": {
+          "width": "1px",
+          "style": "solid",
+          "color": "#e8e4dc",
+          "radius": "18px"
+        },
+        "spacing": {
+          "padding": {
+            "top": "22px",
+            "right": "24px",
+            "bottom": "24px",
+            "left": "24px"
+          }
+        },
+        "shadow": {
+          "preset": "sm"
+        }
+      }
+    },
+    {
+      "id": "preset.content.status-badge",
+      "version": "1.0.0",
+      "componentId": "content.badge",
+      "componentVersion": "1.0.0",
+      "title": "成功状态标签",
+      "description": "用于表达已完成、可用或成功等积极状态。",
+      "tags": ["标签", "状态", "成功", "完成"],
+      "useCases": ["运行状态", "任务完成", "成功提示"],
+      "props": {
+        "text": "已完成",
+        "tone": "success"
+      },
+      "style": {
+        "border": {
+          "radius": "999px"
+        }
+      }
     }
   ]
 }

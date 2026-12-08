@@ -1,12 +1,13 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 
-import { componentByName } from "@/registry/components";
-import type {
-  ComponentManifest,
-  ComponentNode,
-  PageDocument,
-} from "@/types/page";
+import {
+  componentById,
+  getDefaultProps,
+  getPresetById,
+} from "@/registry/components";
+import type { ComponentNode, PageDocument } from "@/types/page";
 
+import { migratePageDocument } from "./pageMigration";
 import {
   canInsertNode,
   canMoveNode,
@@ -29,7 +30,8 @@ const SNAPSHOT_LIMIT = 12;
 
 export type AutosaveStatus = "pending" | "saved";
 export type DragPayload =
-  | { type: "catalog"; component: string }
+  | { type: "catalog"; componentId: string }
+  | { type: "preset"; presetId: string }
   | { type: "node"; nodeId: string };
 
 export interface DropTarget {
@@ -60,18 +62,13 @@ function makeId(componentName: string): string {
   return `${componentName.toLowerCase()}_${suffix}`;
 }
 
-function defaultProps(manifest: ComponentManifest): Record<string, unknown> {
-  return Object.fromEntries(
-    manifest.props.map((prop) => [prop.name, clone(prop.default)]),
-  );
-}
-
 function loadPage(source: PageDocument): PageDocument {
   try {
     const stored = localStorage.getItem(PAGE_STORAGE_KEY);
     if (stored) {
-      const candidate = JSON.parse(stored) as PageDocument;
-      if (candidate.schemaVersion === 1 && candidate.root?.id) {
+      const candidate = migratePageDocument(JSON.parse(stored));
+      if (candidate.root?.id) {
+        localStorage.setItem(PAGE_STORAGE_KEY, JSON.stringify(candidate));
         return candidate;
       }
     }
@@ -88,7 +85,23 @@ function loadSnapshots(): PageSnapshot[] {
       return [];
     }
     const candidate = JSON.parse(stored) as PageSnapshot[];
-    return Array.isArray(candidate) ? candidate.slice(0, SNAPSHOT_LIMIT) : [];
+    if (!Array.isArray(candidate)) {
+      return [];
+    }
+    return candidate
+      .flatMap((snapshot) => {
+        try {
+          return [
+            {
+              ...snapshot,
+              page: migratePageDocument(snapshot.page),
+            },
+          ];
+        } catch {
+          return [];
+        }
+      })
+      .slice(0, SNAPSHOT_LIMIT);
   } catch {
     return [];
   }
@@ -116,7 +129,7 @@ export function usePageEditor(source: PageDocument) {
   );
 
   function supportsChildren(node: ComponentNode): boolean {
-    return componentByName.get(node.component)?.acceptsChildren ?? false;
+    return componentById.get(node.componentId)?.acceptsChildren ?? false;
   }
 
   function flushPage(): void {
@@ -196,24 +209,58 @@ export function usePageEditor(source: PageDocument) {
   }
 
   function addComponent(
-    componentName: string,
+    componentId: string,
     targetId: string,
     position: DropPosition,
   ): boolean {
-    const manifest = componentByName.get(componentName);
+    const manifest = componentById.get(componentId);
     if (!manifest || manifest.name === "Page") {
       return false;
     }
 
     const node: ComponentNode = {
       id: makeId(manifest.name),
-      component: manifest.name,
-      props: defaultProps(manifest),
+      componentId: manifest.id,
+      componentVersion: manifest.version,
+      props: getDefaultProps(manifest),
       style: {},
       children: [],
     };
 
     const inserted = commit(`添加${manifest.title}`, (root) =>
+      insertNode(root, targetId, position, node, supportsChildren),
+    );
+    if (inserted) {
+      selectedId.value = node.id;
+    }
+    return inserted;
+  }
+
+  function addPreset(
+    presetId: string,
+    targetId: string,
+    position: DropPosition,
+  ): boolean {
+    const preset = getPresetById(presetId);
+    const manifest = preset
+      ? componentById.get(preset.componentId)
+      : undefined;
+    if (!preset || !manifest || manifest.name === "Page") {
+      return false;
+    }
+
+    const node: ComponentNode = {
+      id: makeId(manifest.name),
+      componentId: manifest.id,
+      componentVersion: manifest.version,
+      presetId: preset.id,
+      presetVersion: preset.version,
+      displayName: preset.title,
+      props: clone(preset.props),
+      style: clone(preset.style ?? {}),
+      children: [],
+    };
+    const inserted = commit(`添加预设：${preset.title}`, (root) =>
       insertNode(root, targetId, position, node, supportsChildren),
     );
     if (inserted) {
@@ -297,6 +344,132 @@ export function usePageEditor(source: PageDocument) {
     return true;
   }
 
+  function updateNodeDisplayName(nodeId: string, displayName: string): boolean {
+    const node = findNode(page.value.root, nodeId);
+    const nextName = displayName.trim();
+    if (!node || node.displayName === nextName) {
+      return false;
+    }
+
+    const before = clone(page.value);
+    if (nextName) {
+      node.displayName = nextName;
+    } else {
+      delete node.displayName;
+    }
+    pushHistory("重命名实例", before);
+    recordSnapshot("重命名实例");
+    return true;
+  }
+
+  function updateNodeStyle(
+    nodeId: string,
+    path: string[],
+    value: unknown,
+    label: string,
+  ): boolean {
+    const node = findNode(page.value.root, nodeId);
+    if (!node || !path.length) {
+      return false;
+    }
+
+    const current = path.reduce<unknown>(
+      (cursor, key) =>
+        cursor && typeof cursor === "object"
+          ? (cursor as Record<string, unknown>)[key]
+          : undefined,
+      node.style,
+    );
+    if (JSON.stringify(current) === JSON.stringify(value)) {
+      return false;
+    }
+
+    const now = Date.now();
+    const editKey = `${nodeId}.style.${path.join(".")}`;
+    const startsNewHistoryStep =
+      lastPropertyEdit.key !== editKey || now - lastPropertyEdit.at > 900;
+    const before = startsNewHistoryStep ? clone(page.value) : null;
+
+    const style = (node.style ??= {});
+    let cursor: Record<string, unknown> = style as Record<string, unknown>;
+    for (const key of path.slice(0, -1)) {
+      const next = cursor[key];
+      if (!next || typeof next !== "object" || Array.isArray(next)) {
+        cursor[key] = {};
+      }
+      cursor = cursor[key] as Record<string, unknown>;
+    }
+    const finalKey = path.at(-1)!;
+    if (value === undefined || value === "") {
+      delete cursor[finalKey];
+    } else {
+      cursor[finalKey] = value;
+    }
+
+    future.value = [];
+    if (before) {
+      pushHistory(label, before);
+      recordSnapshot(label);
+    }
+    lastPropertyEdit = { key: editKey, at: now };
+    return true;
+  }
+
+  function updateNodeSize(
+    nodeId: string,
+    width: number,
+    height: number,
+    label = "调整组件尺寸",
+  ): boolean {
+    const node = findNode(page.value.root, nodeId);
+    if (!node || nodeId === page.value.root.id) {
+      return false;
+    }
+
+    const size = node.style?.size;
+    const nextWidth = `${Math.round(width)}px`;
+    const nextHeight = `${Math.round(height)}px`;
+    if (size?.width === nextWidth && size?.height === nextHeight) {
+      return false;
+    }
+
+    const now = Date.now();
+    const editKey = `${nodeId}.style.size`;
+    const startsNewHistoryStep =
+      lastPropertyEdit.key !== editKey || now - lastPropertyEdit.at > 900;
+    const before = startsNewHistoryStep ? clone(page.value) : null;
+
+    node.style = {
+      ...(node.style ?? {}),
+      size: {
+        ...(node.style?.size ?? {}),
+        width: nextWidth,
+        height: nextHeight,
+      },
+    };
+    future.value = [];
+    if (before) {
+      pushHistory(label, before);
+      recordSnapshot(label);
+    }
+    lastPropertyEdit = { key: editKey, at: now };
+    return true;
+  }
+
+  function detachPreset(presetId: string): boolean {
+    return commit("移除预设引用", (root) => {
+      let changed = false;
+      for (const node of flattenNodes(root)) {
+        if (node.presetId === presetId) {
+          delete node.presetId;
+          delete node.presetVersion;
+          changed = true;
+        }
+      }
+      return changed;
+    });
+  }
+
   function canDropAt(targetId: string, position: DropPosition): boolean {
     const payload = dragging.value;
     if (!payload) {
@@ -304,7 +477,19 @@ export function usePageEditor(source: PageDocument) {
     }
     if (payload.type === "catalog") {
       return (
-        payload.component !== "Page" &&
+        payload.componentId !== "layout.page" &&
+        canInsertNode(
+          page.value.root,
+          targetId,
+          position,
+          supportsChildren,
+        )
+      );
+    }
+    if (payload.type === "preset") {
+      const preset = getPresetById(payload.presetId);
+      return (
+        Boolean(preset) &&
         canInsertNode(
           page.value.root,
           targetId,
@@ -346,15 +531,15 @@ export function usePageEditor(source: PageDocument) {
     return "inside";
   }
 
-  function beginCatalogDrag(componentName: string, event: DragEvent): void {
-    if (componentName === "Page") {
+  function beginCatalogDrag(componentId: string, event: DragEvent): void {
+    if (componentId === "layout.page") {
       event.preventDefault();
       return;
     }
-    dragging.value = { type: "catalog", component: componentName };
+    dragging.value = { type: "catalog", componentId };
     event.dataTransfer?.setData(
       "application/x-pageforge-component",
-      componentName,
+      componentId,
     );
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = "copy";
@@ -366,6 +551,17 @@ export function usePageEditor(source: PageDocument) {
     event.dataTransfer?.setData("application/x-pageforge-node", nodeId);
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = "move";
+    }
+  }
+
+  function beginPresetDrag(presetId: string, event: DragEvent): void {
+    dragging.value = { type: "preset", presetId };
+    event.dataTransfer?.setData(
+      "application/x-pageforge-preset",
+      presetId,
+    );
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "copy";
     }
   }
 
@@ -385,7 +581,9 @@ export function usePageEditor(source: PageDocument) {
 
     const changed =
       payload.type === "catalog"
-        ? addComponent(payload.component, targetId, position)
+        ? addComponent(payload.componentId, targetId, position)
+        : payload.type === "preset"
+          ? addPreset(payload.presetId, targetId, position)
         : moveExistingNode(payload.nodeId, targetId, position);
     clearDrag();
     return changed;
@@ -431,14 +629,20 @@ export function usePageEditor(source: PageDocument) {
     dragging,
     dropTarget,
     addComponent,
+    addPreset,
     moveExistingNode,
     duplicateExistingNode,
     removeExistingNode,
     moveExistingSibling,
     updateNodeProp,
+    updateNodeDisplayName,
+    updateNodeStyle,
+    updateNodeSize,
+    detachPreset,
     canDropAt,
     dropPositionFor,
     beginCatalogDrag,
+    beginPresetDrag,
     beginNodeDrag,
     clearDrag,
     dropAt,

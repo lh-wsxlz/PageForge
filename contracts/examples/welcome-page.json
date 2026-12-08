@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "id": "page_welcome",
   "name": "PageForge 工作台",
   "target": "vue3",
@@ -49,50 +49,69 @@
   },
   "root": {
     "id": "page_root",
-    "component": "Page",
+    "componentId": "layout.page",
+    "componentVersion": "1.0.0",
+    "displayName": "订单工作台页面",
     "props": {
       "background": "#ffffff"
     },
     "style": {
-      "minHeight": "100%"
+      "size": {
+        "minHeight": "100%"
+      }
     },
     "children": [
       {
         "id": "page_header",
-        "component": "Row",
+        "componentId": "layout.row",
+        "componentVersion": "1.0.0",
+        "displayName": "页面页头",
         "props": {
           "gap": 18,
           "align": "center"
         },
         "style": {
-          "justifyContent": "space-between",
-          "borderBottom": "1px solid #e8e4dc",
-          "paddingBottom": "22px"
+          "border": {
+            "bottom": "1px solid #e8e4dc"
+          },
+          "spacing": {
+            "padding": {
+              "bottom": "22px"
+            }
+          },
+          "layout": {
+            "justify": "between"
+          }
         },
         "children": [
           {
             "id": "header_copy",
-            "component": "Column",
+            "componentId": "layout.column",
+            "componentVersion": "1.0.0",
             "props": {
               "gap": 6
             },
             "children": [
               {
                 "id": "header_eyebrow",
-                "component": "Text",
+                "componentId": "content.text",
+                "componentVersion": "1.0.0",
                 "props": {
                   "text": "PageForge / 页面生成工作台",
                   "variant": "caption"
                 },
                 "style": {
-                  "color": "#2e59e5",
-                  "letterSpacing": "0.02em"
+                  "typography": {
+                    "color": "#2e59e5",
+                    "letterSpacing": "0.02em"
+                  }
                 },
                 "children": []
               },
               {
                 "id": "header_title",
-                "component": "Text",
+                "componentId": "content.text",
+                "componentVersion": "1.0.0",
                 "props": {
                   "text": "把描述变成可编辑的页面",
                   "variant": "display"
@@ -103,7 +122,10 @@
           },
           {
             "id": "header_badge",
-            "component": "Badge",
+            "componentId": "content.badge",
+            "componentVersion": "1.0.0",
+            "presetId": "preset.content.status-badge",
+            "presetVersion": "1.0.0",
             "props": {
               "text": "运行时已就绪",
               "tone": "success"
@@ -114,17 +136,27 @@
       },
       {
         "id": "page_content",
-        "component": "Column",
+        "componentId": "layout.column",
+        "componentVersion": "1.0.0",
+        "displayName": "页面内容区",
         "props": {
           "gap": 20
         },
         "style": {
-          "paddingTop": "28px"
+          "spacing": {
+            "padding": {
+              "top": "28px"
+            }
+          }
         },
         "children": [
           {
             "id": "search_card",
-            "component": "Card",
+            "componentId": "content.card",
+            "componentVersion": "1.0.0",
+            "presetId": "preset.content.info-card",
+            "presetVersion": "1.0.0",
+            "displayName": "订单概览卡片",
             "props": {
               "title": "订单概览",
               "description": "组件树、页面状态与事件模型来自同一份页面文档。"
@@ -132,31 +164,41 @@
             "children": [
               {
                 "id": "search_row",
-                "component": "Row",
+                "componentId": "layout.row",
+                "componentVersion": "1.0.0",
+                "presetId": "preset.layout.search-row",
+                "presetVersion": "1.0.0",
                 "props": {
                   "gap": 12,
                   "align": "center"
                 },
-                "style": {
-                  "marginBottom": "18px"
-                },
                 "children": [
                   {
                     "id": "search_input",
-                    "component": "Input",
+                    "componentId": "form.input",
+                    "componentVersion": "1.0.0",
+                    "presetId": "preset.form.search-input",
+                    "presetVersion": "1.0.0",
                     "props": {
                       "placeholder": "搜索订单号或客户",
                       "value": ""
                     },
                     "style": {
-                      "flex": "1",
-                      "minWidth": "220px"
+                      "layout": {
+                        "flex": "1"
+                      },
+                      "size": {
+                        "minWidth": "220px"
+                      }
                     },
                     "children": []
                   },
                   {
                     "id": "search_button",
-                    "component": "Button",
+                    "componentId": "action.button",
+                    "componentVersion": "1.0.0",
+                    "presetId": "preset.action.primary-button",
+                    "presetVersion": "1.0.0",
                     "props": {
                       "text": "查询订单",
                       "variant": "primary",
@@ -168,7 +210,8 @@
               },
               {
                 "id": "orders_table",
-                "component": "Table",
+                "componentId": "data.table",
+                "componentVersion": "1.0.0",
                 "props": {
                   "columns": [
                     {
@@ -213,7 +256,8 @@
               },
               {
                 "id": "empty_orders",
-                "component": "Text",
+                "componentId": "content.text",
+                "componentVersion": "1.0.0",
                 "props": {
                   "text": "没有找到匹配的订单。调整搜索词后再试一次。",
                   "variant": "body"
@@ -223,10 +267,20 @@
                   "left": "$state.filteredOrders.length",
                   "right": 0
                 },
-                "transition": "fade",
                 "style": {
-                  "padding": "18px 0",
-                  "color": "#667780"
+                  "spacing": {
+                    "padding": {
+                      "top": "18px",
+                      "bottom": "18px"
+                    }
+                  },
+                  "typography": {
+                    "color": "#667780"
+                  },
+                  "animation": {
+                    "preset": "fade",
+                    "durationMs": 180
+                  }
                 },
                 "children": []
               }
@@ -234,7 +288,10 @@
           },
           {
             "id": "next_step_card",
-            "component": "Card",
+            "componentId": "content.card",
+            "componentVersion": "1.0.0",
+            "presetId": "preset.content.info-card",
+            "presetVersion": "1.0.0",
             "props": {
               "title": "下一阶段",
               "description": "M2 已接入页面状态、绑定、条件和模拟请求。"
@@ -242,7 +299,8 @@
             "children": [
               {
                 "id": "next_step_copy",
-                "component": "Text",
+                "componentId": "content.text",
+                "componentVersion": "1.0.0",
                 "props": {
                   "text": "切换到“运行”视图，输入客户名称并查询订单，右侧执行日志会展示每一步动作。",
                   "variant": "body"
