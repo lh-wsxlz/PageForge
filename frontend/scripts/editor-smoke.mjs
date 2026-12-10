@@ -181,8 +181,45 @@ try {
     "Dragging the resize handle did not persist width and height styles.",
   );
 
+  const buttonsBeforeAgent = await page
+    .locator('[data-component="action.button"]')
+    .count();
+  await page.locator(".agent-dock__toggle").click();
+  await page
+    .getByLabel("描述你希望如何修改当前页面")
+    .fill("在这里添加一个按钮");
+  await page.getByRole("button", { name: "生成修改" }).click();
+  await page.getByText("待确认", { exact: true }).waitFor();
+  await page.getByText("新增", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "应用修改" }).click();
+  await page.locator(".agent-message--notice").waitFor();
+  assert(
+    (await page.locator('[data-component="action.button"]').count()) ===
+      buttonsBeforeAgent + 1,
+    "Confirming the Agent patch did not apply the new button.",
+  );
+  await page.getByRole("button", { name: "撤销" }).click();
+  assert(
+    (await page.locator('[data-component="action.button"]').count()) ===
+      buttonsBeforeAgent,
+    "Undo did not revert the confirmed Agent patch.",
+  );
+
+  await page
+    .getByLabel("描述你希望如何修改当前页面")
+    .fill("用现有组件做一个登录页面");
+  await page.getByRole("button", { name: "生成修改" }).click();
+  await page.getByText("待确认", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "应用修改" }).click();
+  await page.locator('input[type="password"]').waitFor();
+  await page.getByRole("button", { name: "登录", exact: true }).waitFor();
+  assert(
+    (await page.getByText("订单概览", { exact: true }).count()) === 0,
+    "The generated login page did not replace the previous page content.",
+  );
+
   console.log(
-    "E2E smoke passed: editor operations, presets, visual styles, resize, autosave, runtime and bindings.",
+    "E2E smoke passed: editor, presets, styles, runtime, Agent patch and login generation.",
   );
 } finally {
   await browser.close();

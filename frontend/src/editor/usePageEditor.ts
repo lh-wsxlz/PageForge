@@ -607,6 +607,22 @@ export function usePageEditor(source: PageDocument) {
     }
   }
 
+  function applyExternalPage(
+    nextPage: PageDocument,
+    label: string,
+    preferredNodeId?: string,
+  ): void {
+    const before = clone(page.value);
+    page.value = clone(nextPage);
+    pushHistory(label, before);
+    recordSnapshot(label);
+    selectedId.value =
+      (preferredNodeId && findNode(page.value.root, preferredNodeId)?.id) ??
+      page.value.root.children[0]?.id ??
+      page.value.root.id;
+    lastPropertyEdit = { key: "", at: 0 };
+  }
+
   watch(page, persistPage, { deep: true });
 
   window.addEventListener("beforeunload", flushPage);
@@ -650,6 +666,7 @@ export function usePageEditor(source: PageDocument) {
     redo,
     restoreSnapshot,
     selectNode,
+    applyExternalPage,
   };
 }
 

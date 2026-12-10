@@ -6,6 +6,7 @@ from app.schemas.agent import AgentRequest, AgentRunStatus
 from app.schemas.page import PageDocument
 from app.schemas.patch import PagePatch
 from app.services.component_registry import EXAMPLE_PAGE_PATH
+from app.services.page_patch import PagePatchApplier
 
 
 def load_page() -> PageDocument:
@@ -96,6 +97,47 @@ def test_fake_graph_adds_button_using_retrieved_component() -> None:
     assert any(asset.id == "action.button" for asset in result.assets)
 
 
+def test_fake_graph_creates_login_page_from_existing_components() -> None:
+    page = load_page()
+    result = AgentRunService(FakeAgentModel()).run(
+        AgentRequest(page=page, instruction="用现有组件做一个登录页面")
+    )
+
+    assert result.status == AgentRunStatus.AWAITING_CONFIRMATION
+    assert result.patch is not None
+    assert result.diff is not None
+    assert len(result.diff.added_nodes) >= 6
+    assert len(result.patch.operations) > 10
+
+    applied = PagePatchApplier().apply(page, result.patch)
+    assert applied.applied
+    assert applied.page is not None
+    page_data = applied.page
+    password_input = next(
+        node
+        for node in _flatten(page_data.root)
+        if node.id == applied.id_mappings["login_password"]
+    )
+    login_button = next(
+        node
+        for node in _flatten(page_data.root)
+        if node.id == applied.id_mappings["login_submit"]
+    )
+    assert password_input.props["type"] == "password"
+    assert login_button.props["text"] == "登录"
+    assert page_data.state == {
+        "username": "",
+        "password": "",
+        "submitted": False,
+    }
+    assert (
+        page_data.behaviors.bindings[f"{password_input.id}.value"]
+        == "$state.password"
+    )
+    assert f"{password_input.id}.change" in page_data.behaviors.events
+    assert f"{login_button.id}.click" in page_data.behaviors.events
+
+
 def test_fake_graph_fails_cleanly_for_unsupported_instruction() -> None:
     result = AgentRunService(FakeAgentModel()).run(
         AgentRequest(page=load_page(), instruction="做一个复杂动画")
@@ -143,3 +185,7 @@ def test_graph_stops_after_two_repair_attempts() -> None:
     )
     assert result.error is not None
     assert "两次自动修复" in result.error
+
+
+def _flatten(node):
+    return [node, *[item for child in node.children for item in _flatten(child)]]

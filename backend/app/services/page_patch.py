@@ -11,6 +11,7 @@ from app.schemas.page import (
 )
 from app.schemas.patch import (
     ChangedNode,
+    ClearPageBehaviorsOperation,
     InsertNodeOperation,
     MoveNodeOperation,
     MovedNodeChange,
@@ -194,7 +195,13 @@ class PagePatchApplier:
             node = self._node(page, operation.node_id, aliases, f"{path}.nodeId")
             node.repeat = deepcopy(operation.value)
         elif isinstance(operation, SetPageStateOperation):
-            page.state.update(deepcopy(operation.state))
+            if operation.replace:
+                page.state = deepcopy(operation.state)
+            else:
+                page.state.update(deepcopy(operation.state))
+        elif isinstance(operation, ClearPageBehaviorsOperation):
+            page.behaviors.bindings.clear()
+            page.behaviors.events.clear()
         elif isinstance(operation, SetPageNameOperation):
             page.name = operation.name
         else:

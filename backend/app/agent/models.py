@@ -41,6 +41,12 @@ class FakeAgentModel:
 
     def plan(self, context: AgentContext) -> AgentPlan:
         instruction = context.instruction.casefold()
+        if any(word in instruction for word in ("登录页", "登录页面", "login page")):
+            return AgentPlan(
+                intent="createLoginPage",
+                summary="使用现有组件创建一个可交互的登录页面演示。",
+            )
+
         if any(word in instruction for word in ("按钮", "button")):
             selected = (
                 _find_node(context.page.root, context.selected_node_id)
@@ -70,13 +76,18 @@ class FakeAgentModel:
                 summary=f"将页面名称改为“{match.group(1).strip()}”。",
             )
 
-        raise AgentModelError("FakeAgentModel 只支持新增按钮和页面改名。")
+        raise AgentModelError(
+            "FakeAgentModel 只支持新增按钮、页面改名和登录页演示。"
+        )
 
     def generate_patch(
         self,
         context: AgentContext,
         plan: AgentPlan,
     ) -> PagePatch:
+        if plan.intent == "createLoginPage":
+            return self._login_page_patch(context, plan)
+
         if plan.intent == "renamePage":
             match = re.search(r"“(.+)”", plan.summary)
             if not match:
@@ -127,3 +138,260 @@ class FakeAgentModel:
             )
 
         raise AgentModelError(f"Unsupported fake intent: {plan.intent}")
+
+    def _login_page_patch(
+        self,
+        context: AgentContext,
+        plan: AgentPlan,
+    ) -> PagePatch:
+        manifests = load_component_manifests()
+        required = {
+            component_id: manifests.get(component_id)
+            for component_id in (
+                "layout.column",
+                "content.card",
+                "content.text",
+                "form.input",
+                "action.button",
+            )
+        }
+        if any(manifest is None for manifest in required.values()):
+            raise AgentModelError("Login page components are not registered.")
+
+        def default_props(
+            component_id: str,
+            **overrides: object,
+        ) -> dict[str, object]:
+            manifest = required[component_id]
+            assert manifest is not None
+            props = {
+                prop["name"]: deepcopy(prop["default"])
+                for prop in manifest["props"]
+            }
+            props.update(overrides)
+            return props
+
+        operations: list[dict[str, object]] = [
+            {"op": "removeNode", "nodeId": child.id}
+            for child in context.page.root.children
+        ]
+        operations.extend(
+            [
+                {"op": "setPageName", "name": "登录"},
+                {
+                    "op": "updateNodeProps",
+                    "nodeId": context.page.root.id,
+                    "props": {"background": "#eef2f1"},
+                },
+                {
+                    "op": "setPageState",
+                    "replace": True,
+                    "state": {
+                        "username": "",
+                        "password": "",
+                        "submitted": False,
+                    },
+                },
+                {"op": "clearPageBehaviors"},
+                {
+                    "op": "insertNode",
+                    "targetId": context.page.root.id,
+                    "position": "inside",
+                    "tempId": "login_shell",
+                    "node": {
+                        "componentId": "layout.column",
+                        "componentVersion": required["layout.column"]["version"],
+                        "displayName": "登录居中区域",
+                        "props": default_props("layout.column", gap=20),
+                        "style": {
+                            "size": {"minHeight": "100%"},
+                            "spacing": {
+                                "padding": {
+                                    "top": "64px",
+                                    "bottom": "64px",
+                                }
+                            },
+                            "layout": {
+                                "align": "center",
+                                "justify": "center",
+                            },
+                        },
+                    },
+                },
+                {
+                    "op": "insertNode",
+                    "targetId": "login_shell",
+                    "position": "inside",
+                    "tempId": "login_card",
+                    "node": {
+                        "componentId": "content.card",
+                        "componentVersion": required["content.card"]["version"],
+                        "presetId": "preset.content.info-card",
+                        "presetVersion": "1.0.0",
+                        "displayName": "登录卡片",
+                        "props": {
+                            "title": "欢迎回来",
+                            "description": "登录后继续管理你的页面。",
+                        },
+                        "style": {
+                            "size": {
+                                "width": "100%",
+                                "maxWidth": "440px",
+                            }
+                        },
+                    },
+                },
+                {
+                    "op": "insertNode",
+                    "targetId": "login_card",
+                    "position": "inside",
+                    "tempId": "login_form",
+                    "node": {
+                        "componentId": "layout.column",
+                        "componentVersion": required["layout.column"]["version"],
+                        "displayName": "登录表单",
+                        "props": default_props("layout.column", gap=12),
+                    },
+                },
+                {
+                    "op": "insertNode",
+                    "targetId": "login_form",
+                    "position": "inside",
+                    "tempId": "login_username",
+                    "node": {
+                        "componentId": "form.input",
+                        "componentVersion": required["form.input"]["version"],
+                        "displayName": "账号输入",
+                        "props": default_props(
+                            "form.input",
+                            type="text",
+                            placeholder="邮箱或用户名",
+                            value="",
+                        ),
+                    },
+                },
+                {
+                    "op": "insertNode",
+                    "targetId": "login_form",
+                    "position": "inside",
+                    "tempId": "login_password",
+                    "node": {
+                        "componentId": "form.input",
+                        "componentVersion": required["form.input"]["version"],
+                        "displayName": "密码输入",
+                        "props": default_props(
+                            "form.input",
+                            type="password",
+                            placeholder="密码",
+                            value="",
+                        ),
+                    },
+                },
+                {
+                    "op": "insertNode",
+                    "targetId": "login_form",
+                    "position": "inside",
+                    "tempId": "login_hint",
+                    "node": {
+                        "componentId": "content.text",
+                        "componentVersion": required["content.text"]["version"],
+                        "props": default_props(
+                            "content.text",
+                            text="这是使用现有组件生成的登录页演示。",
+                            variant="caption",
+                        ),
+                    },
+                },
+                {
+                    "op": "insertNode",
+                    "targetId": "login_form",
+                    "position": "inside",
+                    "tempId": "login_submit",
+                    "node": {
+                        "componentId": "action.button",
+                        "componentVersion": required["action.button"]["version"],
+                        "displayName": "登录按钮",
+                        "props": default_props(
+                            "action.button",
+                            text="登录",
+                            variant="primary",
+                            disabled=False,
+                        ),
+                    },
+                },
+                {
+                    "op": "setBinding",
+                    "nodeId": "login_username",
+                    "prop": "value",
+                    "expression": "$state.username",
+                },
+                {
+                    "op": "setEvent",
+                    "nodeId": "login_username",
+                    "event": "change",
+                    "actions": [
+                        {
+                            "type": "setState",
+                            "params": {
+                                "path": "username",
+                                "value": "$event.target.value",
+                            },
+                        }
+                    ],
+                },
+                {
+                    "op": "setBinding",
+                    "nodeId": "login_password",
+                    "prop": "value",
+                    "expression": "$state.password",
+                },
+                {
+                    "op": "setEvent",
+                    "nodeId": "login_password",
+                    "event": "change",
+                    "actions": [
+                        {
+                            "type": "setState",
+                            "params": {
+                                "path": "password",
+                                "value": "$event.target.value",
+                            },
+                        }
+                    ],
+                },
+                {
+                    "op": "setBinding",
+                    "nodeId": "login_submit",
+                    "prop": "disabled",
+                    "expression": "$state.submitted",
+                },
+                {
+                    "op": "setEvent",
+                    "nodeId": "login_submit",
+                    "event": "click",
+                    "actions": [
+                        {
+                            "type": "setState",
+                            "params": {
+                                "path": "submitted",
+                                "value": True,
+                            },
+                        },
+                        {
+                            "type": "showToast",
+                            "params": {
+                                "message": "登录表单已提交（演示）",
+                            },
+                        },
+                    ],
+                },
+            ]
+        )
+        return PagePatch.model_validate(
+            {
+                "patchVersion": 1,
+                "baseRevision": context.base_revision,
+                "summary": plan.summary,
+                "operations": operations,
+            }
+        )

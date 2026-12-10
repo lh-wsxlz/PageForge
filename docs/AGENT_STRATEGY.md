@@ -1,6 +1,6 @@
 # PageForge Agent 策略草案
 
-状态：核心策略待最终确认；M3.1 的 PagePatch、Revision、确定性应用器、Diff、单 LangGraph 和 FakeAgentModel 已实现，尚未接入真实模型。
+状态：核心策略已确认；M3.1 的 PagePatch、Revision、确定性应用器、Diff、单 LangGraph、FakeAgentModel 和真实模型适配器已实现。真实模型使用 OpenAI 兼容的 Function Calling 工具循环，默认仍由 FakeAgentModel 提供无密钥演示。
 
 ## 1. 项目定位
 
@@ -84,7 +84,7 @@ PagePatch v1 支持以下操作：
 - `insertNode`、`removeNode`、`moveNode`。
 - `updateNodeProps`、`updateNodeStyle`、`setNodeDisplayName`。
 - `setBinding`、`setEvent`、`setCondition`、`setRepeat`。
-- `setPageState`、`setPageName`。
+- `setPageState`、`clearPageBehaviors`、`setPageName`。
 
 Patch 必须携带页面 `baseRevision`。应用器在页面副本上执行操作，最终调用整页语义校验；任一阶段失败都不会返回部分修改。
 
@@ -253,6 +253,8 @@ AgentModel
 之后再接入真实模型，避免把“提示词能出结果”误认为“Agent 工作流正确”。
 
 模型配置放后端环境变量，不把密钥发送到前端。
+
+当前 `ChatModelAdapter` 通过 OpenAI 兼容的 Chat Completions 接口运行，模型可调用组件、预设、样式和 Patch 校验工具。适配器只接受通过 `submit_plan` 或 `submit_page_patch` 工具提交的结构化结果；工具参数和最终结果都会再次经过 Pydantic 与领域校验。模型服务地址、名称、超时和工具轮数均由后端环境变量配置。
 
 ## 8. 安全边界
 

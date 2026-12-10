@@ -10,6 +10,8 @@ import {
 
 import samplePageJson from "@contracts/examples/welcome-page.json";
 
+import { applyPagePatch, generateAgentPatch } from "@/agent/agentApi";
+import AgentStudio from "@/components/AgentStudio.vue";
 import NodeContextMenu from "@/components/NodeContextMenu.vue";
 import PageRenderer from "@/components/PageRenderer.vue";
 import PresetEditorModal from "@/components/PresetEditorModal.vue";
@@ -28,6 +30,9 @@ import {
   upsertComponentPreset,
 } from "@/registry/components";
 import { usePageRuntime } from "@/runtime/usePageRuntime";
+import type {
+  AgentRunResult,
+} from "@/types/agent";
 import type {
   ComponentManifest,
   ComponentNode,
@@ -67,6 +72,7 @@ const {
   redo,
   restoreSnapshot,
   selectNode,
+  applyExternalPage,
 } = pageEditor;
 
 const pageRuntime = usePageRuntime(page);
@@ -92,6 +98,11 @@ const presetModal = ref<{
 } | null>(null);
 const resizeHandlePosition = ref<{ left: number; top: number } | null>(null);
 const resizing = ref(false);
+const agentOpen = ref(false);
+const agentBusy = ref(false);
+const agentResult = ref<AgentRunResult | null>(null);
+const agentError = ref("");
+const agentNotice = ref("");
 
 const categoryLabels: Record<string, string> = {
   layout: "布局",
@@ -144,6 +155,10 @@ const selectedManifest = computed(() =>
 );
 const selectedComponent = computed(() =>
   getComponentDefinition(selectedNode.value),
+);
+const selectedAgentLabel = computed(
+  () =>
+    `${getNodeTypeLabel(selectedNode.value)} / ${selectedNode.value.id}`,
 );
 const eventCount = computed(
   () => Object.values(page.value.behaviors.events).flat().length,
@@ -499,6 +514,70 @@ function setViewMode(mode: "edit" | "run" | "schema"): void {
     resetRuntime();
   }
   viewMode.value = mode;
+}
+
+function toggleAgent(): void {
+  agentOpen.value = !agentOpen.value;
+}
+
+async function runAgent(instruction: string): Promise<void> {
+  agentOpen.value = true;
+  agentBusy.value = true;
+  agentError.value = "";
+  agentNotice.value = "";
+  agentResult.value = null;
+  try {
+    agentResult.value = await generateAgentPatch(
+      page.value,
+      instruction,
+      selectedNode.value.id,
+    );
+  } catch (error) {
+    agentError.value =
+      error instanceof Error ? error.message : "Agent 请求失败。";
+  } finally {
+    agentBusy.value = false;
+  }
+}
+
+async function confirmAgentPatch(): Promise<void> {
+  const result = agentResult.value;
+  if (!result?.patch) {
+    return;
+  }
+
+  agentBusy.value = true;
+  agentError.value = "";
+  try {
+    const applied = await applyPagePatch(page.value, result.patch);
+    if (!applied.applied || !applied.page) {
+      agentError.value =
+        applied.issues.map((issue) => issue.message).join("；") ||
+        "页面已发生变化，请重新生成修改。";
+      return;
+    }
+
+    const addedNodeId = applied.diff?.addedNodes[0]?.id;
+    applyExternalPage(
+      applied.page,
+      `Agent：${result.patch.summary}`,
+      addedNodeId,
+    );
+    agentNotice.value = `已应用：${result.patch.summary}`;
+    agentResult.value = null;
+    agentError.value = "";
+  } catch (error) {
+    agentError.value =
+      error instanceof Error ? error.message : "应用 Agent 修改失败。";
+  } finally {
+    agentBusy.value = false;
+  }
+}
+
+function discardAgentPatch(): void {
+  agentResult.value = null;
+  agentError.value = "";
+  agentNotice.value = "";
 }
 
 function handleRuntimeEvent(
@@ -944,6 +1023,19 @@ watch(
           <span><strong>{{ page.target }}</strong> 输出目标</span>
           <span>自动保存到浏览器</span>
         </footer>
+
+        <AgentStudio
+          :open="agentOpen"
+          :busy="agentBusy"
+          :result="agentResult"
+          :error="agentError"
+          :notice="agentNotice"
+          :selected-label="selectedAgentLabel"
+          @toggle="toggleAgent"
+          @run="runAgent"
+          @confirm="confirmAgentPatch"
+          @discard="discardAgentPatch"
+        />
       </main>
 
       <aside class="inspector-panel" aria-label="节点检查器">

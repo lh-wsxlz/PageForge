@@ -1,8 +1,8 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.agent.chat_model import create_agent_model
 from app.agent.graph import AgentRunService
-from app.agent.models import FakeAgentModel
 from app.schemas.agent import AgentRequest, AgentRunResult
 from app.schemas.page import PageDocument, ValidationResult
 from app.schemas.patch import (
@@ -38,12 +38,13 @@ app.add_middleware(
 
 validator = PageValidator()
 patch_applier = PagePatchApplier()
-agent_service = AgentRunService(FakeAgentModel())
+agent_model = create_agent_model()
+agent_service = AgentRunService(agent_model)
 
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
-    return {"status": "ok"}
+    return {"status": "ok", "agentModel": agent_model.name}
 
 
 @app.get("/api/components")

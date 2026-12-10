@@ -96,6 +96,11 @@ class SetRepeatOperation(ContractModel):
 class SetPageStateOperation(ContractModel):
     op: Literal["setPageState"]
     state: dict[str, Any] = Field(min_length=1)
+    replace: bool = False
+
+
+class ClearPageBehaviorsOperation(ContractModel):
+    op: Literal["clearPageBehaviors"]
 
 
 class SetPageNameOperation(ContractModel):
@@ -115,6 +120,7 @@ PatchOperation = Annotated[
     | SetConditionOperation
     | SetRepeatOperation
     | SetPageStateOperation
+    | ClearPageBehaviorsOperation
     | SetPageNameOperation,
     Field(discriminator="op"),
 ]

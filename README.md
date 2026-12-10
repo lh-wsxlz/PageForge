@@ -13,8 +13,10 @@ M0–M2.5A 已经完成，M3.1 的确定性 Agent 基础已经接入。当前版
 - 右侧常用样式检查器和画布尺寸拖拽。
 - Schema v1 本地页面自动迁移到 v2。
 - `PagePatch` v1、页面 Revision、确定性应用器和结构化 Diff。
-- 单 LangGraph 工作流、`AgentModel` 接口与确定性 `FakeAgentModel`。
+- 单 LangGraph 工作流、`AgentModel` 接口、确定性 `FakeAgentModel` 与真实模型适配器。
 - 组件/预设检索、页面上下文、规划和最多两次自动修复。
+- OpenAI 兼容模型的 Function Calling 工具循环，可检索组件、预设和样式，并预校验 Patch。
+- 画布内 Agent 指令台、结构化 Diff、Graph 轨迹和人工确认应用。
 - 从组件库向画布拖入组件，支持嵌套、移动和排序。
 - 根据组件 Manifest 自动生成属性编辑控件。
 - 通过右键菜单复制、上移、下移或删除节点。
@@ -24,7 +26,18 @@ M0–M2.5A 已经完成，M3.1 的确定性 Agent 基础已经接入。当前版
 - 模拟请求、Toast、弹窗和实时执行日志。
 - FastAPI 组件查询、示例页面与页面语义校验接口。
 
-真实模型尚未接入。当前 `/api/agent/generate` 使用 `FakeAgentModel`，确定性地支持“页面改名”和“新增按钮”两种请求，用于验证工作流、错误修复和结果契约。
+默认使用 `FakeAgentModel`，确定性地支持“页面改名”“新增按钮”和“登录页演示”三种请求，适合无密钥演示和回归测试。配置后端环境变量后，`/api/agent/generate` 会切换到真实模型；所有模型输出仍必须经过同一套 PagePatch、整页语义和 Revision 校验。
+
+真实模型通过 OpenAI 兼容的 `/chat/completions` 接口接入，当前暴露以下工具：
+
+- `search_components`：检索组件。
+- `get_component_manifest`：读取组件属性、事件和版本。
+- `search_component_presets`：检索组件预设。
+- `get_component_preset`：展开预设属性和样式。
+- `get_style_catalog`：读取结构化样式 Schema、阴影和动画枚举。
+- `validate_page_patch`：在提交前校验 Patch 和整页语义。
+
+模型不能直接访问宿主文件系统、Shell、任意源码执行或密钥。后续自定义代码组件仍按 M5 的隔离沙箱和 `CodePatch` 路线实现。
 
 组件资产接口：
 
@@ -37,6 +50,8 @@ M0–M2.5A 已经完成，M3.1 的确定性 Agent 基础已经接入。当前版
 - `POST /api/agent/generate`：运行单 LangGraph，返回待确认的 Patch、Diff、执行轨迹和修复次数。
 
 M3.1 的“应用”是确定性语义应用，不会写入数据库；前端在用户确认后使用返回的新页面替换当前页面。持久化和版本历史在 M4 接入。
+
+前端开发服务器会把 `/api` 代理到 `http://127.0.0.1:8000`。启动前后端后，可以直接在画布底部的 Page Agent 中输入“在这里添加一个按钮”“把页面改名为订单中心”或“用现有组件做一个登录页面”，检查 Diff 后应用修改。
 
 ## 项目结构
 
@@ -68,6 +83,20 @@ uvicorn app.main:app --reload --app-dir backend
 ```
 
 后端默认地址为 `http://localhost:8000`，接口文档位于 `http://localhost:8000/docs`。
+
+### 接入真实模型
+
+任意兼容 OpenAI Chat Completions 与 Function Calling 的服务均可接入。密钥只在后端进程环境中读取，不会发送到浏览器。PowerShell 示例：
+
+```powershell
+$env:AGENT_MODEL_PROVIDER="openai-compatible"
+$env:AGENT_MODEL_NAME="your-model-name"
+$env:AGENT_MODEL_BASE_URL="https://api.openai.com/v1"
+$env:AGENT_MODEL_API_KEY="replace-with-your-key"
+uvicorn app.main:app --reload --app-dir backend
+```
+
+也可以使用本机模型服务或代理，只需把 `AGENT_MODEL_BASE_URL` 指向其 API 根地址。修改环境变量后需要重启后端。`GET /api/health` 会返回当前模型名称；不设置 `AGENT_MODEL_PROVIDER` 时默认是 `fake-v1`。
 
 ## 启动前端
 

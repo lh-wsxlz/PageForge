@@ -171,6 +171,13 @@
       "events": ["change", "focus", "blur"],
       "props": [
         {
+          "name": "type",
+          "label": "输入类型",
+          "type": "select",
+          "default": "text",
+          "options": ["text", "password", "email"]
+        },
+        {
           "name": "placeholder",
           "label": "占位文字",
           "type": "string",

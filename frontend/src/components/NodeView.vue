@@ -114,7 +114,7 @@ const attributes = computed(() => {
       };
     case "Input":
       return {
-        type: "text",
+        type: String(resolvedProps.value.type ?? "text"),
         value: String(resolvedProps.value.value ?? ""),
         placeholder: String(resolvedProps.value.placeholder ?? ""),
         readonly: !props.interactive,
