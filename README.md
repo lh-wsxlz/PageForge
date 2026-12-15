@@ -17,6 +17,7 @@ M0–M2.5A 已经完成，M3.1 的确定性 Agent 基础已经接入。当前版
 - 组件/预设检索、页面上下文、规划和最多两次自动修复。
 - OpenAI 兼容模型的 Function Calling 工具循环，可检索组件、预设和样式，并预校验 Patch。
 - 画布内 Agent 指令台、结构化 Diff、Graph 轨迹和人工确认应用。
+- Agent 执行过程的 SSE 实时推送，生成期间可查看每个 Graph 节点进度。
 - 从组件库向画布拖入组件，支持嵌套、移动和排序。
 - 根据组件 Manifest 自动生成属性编辑控件。
 - 通过右键菜单复制、上移、下移或删除节点。
@@ -26,7 +27,7 @@ M0–M2.5A 已经完成，M3.1 的确定性 Agent 基础已经接入。当前版
 - 模拟请求、Toast、弹窗和实时执行日志。
 - FastAPI 组件查询、示例页面与页面语义校验接口。
 
-默认使用 `FakeAgentModel`，确定性地支持“页面改名”“新增按钮”和“登录页演示”三种请求，适合无密钥演示和回归测试。配置后端环境变量后，`/api/agent/generate` 会切换到真实模型；所有模型输出仍必须经过同一套 PagePatch、整页语义和 Revision 校验。
+未配置模型名时默认使用 `FakeAgentModel`，确定性地支持“页面改名”“新增按钮”和“登录页演示”三种请求，适合无密钥演示和回归测试。配置 `OPENAI_MODEL` 后，`/api/agent/generate` 会自动切换到真实模型；所有模型输出仍必须经过同一套 PagePatch、整页语义和 Revision 校验。
 
 真实模型通过 OpenAI 兼容的 `/chat/completions` 接口接入，当前暴露以下工具：
 
@@ -48,6 +49,7 @@ M0–M2.5A 已经完成，M3.1 的确定性 Agent 基础已经接入。当前版
 - `POST /api/pages/revision`：计算页面 Revision。
 - `POST /api/page-patches/apply`：在页面副本上校验并应用 Patch，返回新页面和 Diff。
 - `POST /api/agent/generate`：运行单 LangGraph，返回待确认的 Patch、Diff、执行轨迹和修复次数。
+- `POST /api/agent/generate/stream`：使用 SSE 逐节点返回执行轨迹，最后返回完整 Agent 结果。
 
 M3.1 的“应用”是确定性语义应用，不会写入数据库；前端在用户确认后使用返回的新页面替换当前页面。持久化和版本历史在 M4 接入。
 
@@ -84,19 +86,25 @@ uvicorn app.main:app --reload --app-dir backend
 
 后端默认地址为 `http://localhost:8000`，接口文档位于 `http://localhost:8000/docs`。
 
-### 接入真实模型
-
-任意兼容 OpenAI Chat Completions 与 Function Calling 的服务均可接入。密钥只在后端进程环境中读取，不会发送到浏览器。PowerShell 示例：
+如果启动时报 `ModuleNotFoundError: No module named 'langgraph'`，通常是终端或编辑器仍在使用 Miniconda 的 `base` 解释器。`langgraph` 安装在项目的 `pageforge` 环境中，可以执行下面的命令固定解释器，无需把项目依赖安装到 `base`：
 
 ```powershell
-$env:AGENT_MODEL_PROVIDER="openai-compatible"
-$env:AGENT_MODEL_NAME="your-model-name"
-$env:AGENT_MODEL_BASE_URL="https://api.openai.com/v1"
-$env:AGENT_MODEL_API_KEY="replace-with-your-key"
-uvicorn app.main:app --reload --app-dir backend
+D:\miniconda\envs\pageforge\python.exe -m uvicorn app.main:app --reload --app-dir backend
 ```
 
-也可以使用本机模型服务或代理，只需把 `AGENT_MODEL_BASE_URL` 指向其 API 根地址。修改环境变量后需要重启后端。`GET /api/health` 会返回当前模型名称；不设置 `AGENT_MODEL_PROVIDER` 时默认是 `fake-v1`。
+也可以在 VS Code 中重新选择 `Python: D:\miniconda\envs\pageforge\python.exe`。项目本地的 `.vscode/settings.json` 已将该解释器设为默认值；已经打开的旧终端仍需重新打开。
+
+### 接入真实模型
+
+任意兼容 OpenAI Chat Completions 与 Function Calling 的服务均可接入。后端启动时会读取项目根目录的 `.env`，系统环境变量优先于 `.env`。密钥只在后端进程中读取，不会发送到浏览器。`.env` 示例：
+
+```dotenv
+OPENAI_API_KEY=replace-with-your-key
+OPENAI_BASE_URL=https://ws-13a0yao6265rtqe9.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+OPENAI_MODEL=deepseek-v4.1-flash
+```
+
+也可以使用 `AGENT_MODEL_API_KEY`、`AGENT_MODEL_BASE_URL`、`AGENT_MODEL_NAME` 覆盖对应配置。修改配置后需要重启后端。`GET /api/health` 会返回当前模型名称；需要强制离线演示时设置 `AGENT_MODEL_PROVIDER=fake`。
 
 ## 启动前端
 
@@ -156,4 +164,22 @@ npm run test:e2e
 ```
 
 端到端测试覆盖拖入组件、属性编辑、撤销、重做、右键复制、页面快照和自动保存刷新。
+
+## Agent 评测
+
+`backend/evals/agent_cases.json` 包含 38 条中文黄金用例，覆盖页面改名、局部插入与更新、登录页、结构化样式、树结构、行为、预设复用、多操作和安全边界。评测器会实际应用模型返回的 Patch，并与原始页面和受保护节点比较。
+
+运行确定性假模型基线：
+
+```powershell
+python backend\scripts\evaluate_agent.py --model fake
+```
+
+配额和密钥可用后运行真实模型：
+
+```powershell
+python backend\scripts\evaluate_agent.py --model configured --output backend\evals\configured-latest.json
+```
+
+报告包括整组通过率、Patch Schema 通过率、Patch 应用率、受保护节点误改率、平均修复次数以及 P50/P95 延迟。当前假模型仅用于测量工作流和回归基线，不代表真实模型的生成质量。
 

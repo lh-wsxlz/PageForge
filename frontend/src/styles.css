@@ -2380,6 +2380,33 @@ input:focus-visible {
   line-height: 1.45;
 }
 
+.agent-live-trace {
+  display: grid;
+  gap: 3px;
+  margin: 7px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-live-trace li {
+  display: grid;
+  grid-template-columns: 105px minmax(0, 1fr);
+  gap: 7px;
+  padding-top: 3px;
+  border-top: 1px solid #d5def5;
+}
+
+.agent-live-trace code {
+  color: var(--cobalt-dark);
+  font: 8px/1.4 var(--font-mono);
+}
+
+.agent-live-trace span {
+  color: var(--muted);
+  font-size: 8px;
+  line-height: 1.4;
+}
+
 .agent-result {
   margin-top: 15px;
   padding-top: 13px;

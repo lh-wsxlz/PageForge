@@ -84,6 +84,11 @@ export interface AgentRunResult {
   error?: string;
 }
 
+export type AgentStreamEvent =
+  | { event: "trace"; data: AgentTraceStep }
+  | { event: "result"; data: AgentRunResult }
+  | { event: "error"; data: { message: string } };
+
 export interface PatchApplyResult {
   applied: boolean;
   previousRevision: string;

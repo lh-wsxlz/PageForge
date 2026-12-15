@@ -161,8 +161,10 @@ class HttpChatCompletionClient:
             response.raise_for_status()
             data = response.json()
         except httpx.HTTPStatusError as error:
+            detail = _safe_error_message(error.response)
+            suffix = f"：{detail}" if detail else ""
             raise AgentModelError(
-                f"模型服务返回 HTTP {error.response.status_code}。"
+                f"模型服务返回 HTTP {error.response.status_code}{suffix}。"
             ) from error
         except (httpx.HTTPError, ValueError) as error:
             raise AgentModelError("无法连接模型服务或响应不是有效 JSON。") from error
@@ -170,6 +172,24 @@ class HttpChatCompletionClient:
         if not isinstance(data, dict):
             raise AgentModelError("模型服务返回了无法识别的响应。")
         return data
+
+
+def _safe_error_message(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return ""
+    parts = [
+        str(value).strip()
+        for value in (error.get("code"), error.get("message"))
+        if value
+    ]
+    return " / ".join(parts)[:300]
 
 
 class ChatModelAdapter:
@@ -280,14 +300,18 @@ class ChatModelAdapter:
     ) -> AgentPlan | PagePatch:
         force_submission = False
 
-        for _ in range(self._max_tool_rounds + 1):
+        for round_index in range(self._max_tool_rounds + 1):
+            require_submission = (
+                force_submission
+                or round_index == self._max_tool_rounds
+            )
             active_tools = (
                 [
                     tool
                     for tool in tools
                     if tool["function"]["name"] == submit_name
                 ]
-                if force_submission
+                if require_submission
                 else tools
             )
             payload: dict[str, Any] = {
@@ -296,8 +320,11 @@ class ChatModelAdapter:
                 "tools": active_tools,
                 "temperature": 0,
             }
-            if force_submission:
-                payload["tool_choice"] = "required"
+            if require_submission:
+                payload["tool_choice"] = {
+                    "type": "function",
+                    "function": {"name": submit_name},
+                }
 
             message = self._message_from_response(self._complete(payload))
             tool_calls = message.get("tool_calls") or []
@@ -512,30 +539,41 @@ def _env_float(name: str, default: float, minimum: float) -> float:
         raise ValueError(f"{name} must be a number.") from error
 
 
+def _env_value(*names: str, default: str = "") -> str:
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return default
+
+
 def create_agent_model():
     from app.agent.models import AgentModel, FakeAgentModel
 
-    provider = os.getenv("AGENT_MODEL_PROVIDER", "fake").strip().lower()
+    model_name = _env_value("AGENT_MODEL_NAME", "OPENAI_MODEL")
+    provider = _env_value("AGENT_MODEL_PROVIDER").lower()
+    if not provider:
+        provider = "openai-compatible" if model_name else "fake"
     if provider == "fake":
         return FakeAgentModel()
     if provider not in {"openai", "openai-compatible"}:
         raise ValueError(
             "AGENT_MODEL_PROVIDER must be fake, openai, or openai-compatible."
         )
-
-    model_name = os.getenv("AGENT_MODEL_NAME", "").strip()
     if not model_name:
-        raise ValueError("AGENT_MODEL_NAME is required for the real model.")
+        raise ValueError(
+            "OPENAI_MODEL or AGENT_MODEL_NAME is required for the real model."
+        )
 
-    base_url = os.getenv(
+    base_url = _env_value(
         "AGENT_MODEL_BASE_URL",
-        "https://api.openai.com/v1",
-    ).strip()
-    api_key = (
-        os.getenv("AGENT_MODEL_API_KEY")
-        or os.getenv("OPENAI_API_KEY")
-        or ""
-    ).strip()
+        "OPENAI_BASE_URL",
+        default="https://api.openai.com/v1",
+    )
+    api_key = _env_value(
+        "AGENT_MODEL_API_KEY",
+        "OPENAI_API_KEY",
+    )
     client = HttpChatCompletionClient(
         base_url=base_url,
         api_key=api_key or None,

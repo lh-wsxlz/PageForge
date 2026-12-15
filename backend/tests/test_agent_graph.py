@@ -149,6 +149,33 @@ def test_fake_graph_fails_cleanly_for_unsupported_instruction() -> None:
     assert result.trace[-1].node == "plan_task"
 
 
+def test_agent_service_streams_each_graph_node_then_result() -> None:
+    events = list(
+        AgentRunService(FakeAgentModel()).stream(
+            AgentRequest(
+                page=load_page(),
+                instruction="把页面改名为流式结果",
+            )
+        )
+    )
+
+    traces = [
+        data
+        for event, data in events
+        if event == "trace"
+    ]
+    assert [step.node for step in traces] == [
+        "normalize_request",
+        "build_context",
+        "retrieve_assets",
+        "plan_task",
+        "generate_patch",
+        "validate_patch",
+    ]
+    assert events[-1][0] == "result"
+    assert events[-1][1].status == AgentRunStatus.AWAITING_CONFIRMATION
+
+
 def test_graph_repairs_one_invalid_patch_then_succeeds() -> None:
     model = RepairOnceModel()
     result = AgentRunService(model).run(

@@ -2,12 +2,17 @@
 import { computed, ref } from "vue";
 
 import { componentById } from "@/registry/components";
-import type { AgentRunResult, NodeChange } from "@/types/agent";
+import type {
+  AgentRunResult,
+  AgentTraceStep,
+  NodeChange,
+} from "@/types/agent";
 
 const props = defineProps<{
   open: boolean;
   busy: boolean;
   result: AgentRunResult | null;
+  trace: AgentTraceStep[];
   error: string;
   notice: string;
   selectedLabel: string;
@@ -218,7 +223,20 @@ function usePrompt(prompt: string): void {
           aria-live="polite"
         >
           <span></span>
-          <p>正在检索组件、生成 Patch 并执行确定性校验。</p>
+          <div class="agent-progress__content">
+            <p>
+              {{
+                trace.at(-1)?.message ??
+                  "正在读取页面上下文并启动 Graph。"
+              }}
+            </p>
+            <ol v-if="trace.length" class="agent-live-trace">
+              <li v-for="step in trace.slice(-4)" :key="`${step.node}-${step.message}`">
+                <code>{{ step.node }}</code>
+                <span>{{ step.message }}</span>
+              </li>
+            </ol>
+          </div>
         </div>
 
         <section

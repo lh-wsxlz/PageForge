@@ -10,7 +10,7 @@ import {
 
 import samplePageJson from "@contracts/examples/welcome-page.json";
 
-import { applyPagePatch, generateAgentPatch } from "@/agent/agentApi";
+import { applyPagePatch, generateAgentPatchStream } from "@/agent/agentApi";
 import AgentStudio from "@/components/AgentStudio.vue";
 import NodeContextMenu from "@/components/NodeContextMenu.vue";
 import PageRenderer from "@/components/PageRenderer.vue";
@@ -32,6 +32,7 @@ import {
 import { usePageRuntime } from "@/runtime/usePageRuntime";
 import type {
   AgentRunResult,
+  AgentTraceStep,
 } from "@/types/agent";
 import type {
   ComponentManifest,
@@ -103,6 +104,7 @@ const agentBusy = ref(false);
 const agentResult = ref<AgentRunResult | null>(null);
 const agentError = ref("");
 const agentNotice = ref("");
+const agentTrace = ref<AgentTraceStep[]>([]);
 
 const categoryLabels: Record<string, string> = {
   layout: "布局",
@@ -526,12 +528,19 @@ async function runAgent(instruction: string): Promise<void> {
   agentError.value = "";
   agentNotice.value = "";
   agentResult.value = null;
+  agentTrace.value = [];
   try {
-    agentResult.value = await generateAgentPatch(
+    agentResult.value = await generateAgentPatchStream(
       page.value,
       instruction,
       selectedNode.value.id,
+      (event) => {
+        if (event.event === "trace") {
+          agentTrace.value = [...agentTrace.value, event.data];
+        }
+      },
     );
+    agentTrace.value = agentResult.value.trace;
   } catch (error) {
     agentError.value =
       error instanceof Error ? error.message : "Agent 请求失败。";
@@ -578,6 +587,7 @@ function discardAgentPatch(): void {
   agentResult.value = null;
   agentError.value = "";
   agentNotice.value = "";
+  agentTrace.value = [];
 }
 
 function handleRuntimeEvent(
@@ -1028,6 +1038,7 @@ watch(
           :open="agentOpen"
           :busy="agentBusy"
           :result="agentResult"
+          :trace="agentTrace"
           :error="agentError"
           :notice="agentNotice"
           :selected-label="selectedAgentLabel"

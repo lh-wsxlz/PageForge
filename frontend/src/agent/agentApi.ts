@@ -1,5 +1,7 @@
 import type {
   AgentRunResult,
+  AgentStreamEvent,
+  AgentTraceStep,
   PagePatch,
   PatchApplyResult,
 } from "@/types/agent";
@@ -36,6 +38,119 @@ export function generateAgentPatch(
     instruction,
     selectedNodeId,
   });
+}
+
+async function consumeSse(
+  response: Response,
+  onEvent: (event: string, data: unknown) => void,
+): Promise<void> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new Error("浏览器没有收到 Agent 流式响应。");
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const dispatch = (block: string): void => {
+    let event = "message";
+    const data: string[] = [];
+    for (const line of block.split("\n")) {
+      if (!line || line.startsWith(":")) {
+        continue;
+      }
+      const separator = line.indexOf(":");
+      const field = separator === -1 ? line : line.slice(0, separator);
+      const rawValue = separator === -1 ? "" : line.slice(separator + 1);
+      const value = rawValue.startsWith(" ") ? rawValue.slice(1) : rawValue;
+      if (field === "event") {
+        event = value;
+      } else if (field === "data") {
+        data.push(value);
+      }
+    }
+    if (data.length) {
+      try {
+        onEvent(event, JSON.parse(data.join("\n")));
+      } catch (error) {
+        throw new Error(
+          error instanceof Error
+            ? `无法解析 Agent 流事件：${error.message}`
+            : "无法解析 Agent 流事件。",
+        );
+      }
+    }
+  };
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    buffer += decoder.decode(value, { stream: !done });
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      dispatch(buffer.slice(0, boundary));
+      buffer = buffer.slice(boundary + 2);
+      boundary = buffer.indexOf("\n\n");
+    }
+    if (done) {
+      break;
+    }
+  }
+  if (buffer.trim()) {
+    dispatch(buffer);
+  }
+  reader.releaseLock();
+}
+
+export async function generateAgentPatchStream(
+  page: PageDocument,
+  instruction: string,
+  selectedNodeId: string | undefined,
+  onEvent: (event: AgentStreamEvent) => void,
+): Promise<AgentRunResult> {
+  const response = await fetch(`${apiBase}/api/agent/generate/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ page, instruction, selectedNodeId }),
+  });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as
+      | { detail?: unknown }
+      | null;
+    throw new Error(
+      typeof body?.detail === "string"
+        ? body.detail
+        : `Agent 流请求失败（${response.status}）`,
+    );
+  }
+
+  let result: AgentRunResult | null = null;
+  let streamError = "";
+  await consumeSse(response, (event, data) => {
+    if (event === "trace") {
+      onEvent({ event: "trace", data: data as AgentTraceStep });
+    } else if (event === "result") {
+      result = data as AgentRunResult;
+      onEvent({ event: "result", data: result });
+    } else if (event === "error") {
+      streamError =
+        typeof data === "object" &&
+        data !== null &&
+        "message" in data &&
+        typeof data.message === "string"
+          ? data.message
+          : "Agent 流执行失败。";
+      onEvent({
+        event: "error",
+        data: { message: streamError },
+      });
+    }
+  });
+  if (streamError) {
+    throw new Error(streamError);
+  }
+  if (!result) {
+    throw new Error("Agent 流结束但没有返回结果。");
+  }
+  return result;
 }
 
 export function applyPagePatch(

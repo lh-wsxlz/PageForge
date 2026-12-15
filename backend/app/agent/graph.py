@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -306,6 +307,29 @@ class AgentRunService:
                 "trace": [],
             }
         )
+        return self._result_from_state(state)
+
+    def stream(
+        self,
+        request: AgentRequest,
+    ) -> Iterator[tuple[str, AgentTraceStep | AgentRunResult]]:
+        state: AgentGraphState = {
+            "request": request,
+            "trace": [],
+        }
+        for chunk in self._graph.stream(state, stream_mode="updates"):
+            for update in chunk.values():
+                if not isinstance(update, dict):
+                    continue
+                state.update(update)
+                trace = update.get("trace")
+                if trace:
+                    yield "trace", trace[-1]
+
+        yield "result", self._result_from_state(state)
+
+    @staticmethod
+    def _result_from_state(state: AgentGraphState) -> AgentRunResult:
         apply_result = state.get("apply_result")
         status = AgentRunStatus(state.get("status", "failed"))
         return AgentRunResult(
