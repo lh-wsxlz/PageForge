@@ -1,0 +1,268 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Engine,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+)
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    mapped_column,
+    sessionmaker,
+)
+from sqlalchemy.pool import StaticPool
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class ProjectRecord(Base):
+    __tablename__ = "projects"
+
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        onupdate=utcnow,
+        nullable=False,
+    )
+
+
+class PageRecord(Base):
+    __tablename__ = "pages"
+
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id"),
+        nullable=False,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    revision: Mapped[str] = mapped_column(String(71), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    document: Mapped[dict] = mapped_column(JSON, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        onupdate=utcnow,
+        nullable=False,
+    )
+
+
+class PageVersionRecord(Base):
+    __tablename__ = "page_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "page_id",
+            "version",
+            name="uq_page_version",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    page_id: Mapped[str] = mapped_column(
+        ForeignKey("pages.id"),
+        nullable=False,
+        index=True,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    revision: Mapped[str] = mapped_column(String(71), nullable=False)
+    document: Mapped[dict] = mapped_column(JSON, nullable=False)
+    label: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        nullable=False,
+    )
+
+
+class ComponentVersionRecord(Base):
+    __tablename__ = "component_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "component_id",
+            "version",
+            name="uq_component_version",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    component_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    version: Mapped[str] = mapped_column(String(40), nullable=False)
+    manifest: Mapped[dict] = mapped_column(JSON, nullable=False)
+    source_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    compiled: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        nullable=False,
+    )
+
+
+class ComponentFileRecord(Base):
+    __tablename__ = "component_files"
+    __table_args__ = (
+        UniqueConstraint(
+            "component_id",
+            "version",
+            "path",
+            name="uq_component_file",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    component_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    version: Mapped[str] = mapped_column(String(40), nullable=False)
+    path: Mapped[str] = mapped_column(String(240), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class PresetAssetRecord(Base):
+    __tablename__ = "component_presets"
+
+    preset_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    version: Mapped[str] = mapped_column(String(40), nullable=False)
+    component_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    definition: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    hidden: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        onupdate=utcnow,
+        nullable=False,
+    )
+
+
+class DesignTokenRecord(Base):
+    __tablename__ = "design_tokens"
+
+    token_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    category: Mapped[str] = mapped_column(String(40), nullable=False)
+    value: Mapped[str] = mapped_column(String(300), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        onupdate=utcnow,
+        nullable=False,
+    )
+
+
+class AgentRunRecord(Base):
+    __tablename__ = "agent_runs"
+
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    page_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    instruction: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(40), nullable=False)
+    request: Mapped[dict] = mapped_column(JSON, nullable=False)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        onupdate=utcnow,
+        nullable=False,
+    )
+
+
+class MemoryRecord(Base):
+    __tablename__ = "memories"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "fingerprint",
+            name="uq_project_memory_fingerprint",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(40), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    importance: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    hits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        onupdate=utcnow,
+        nullable=False,
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
+    )
+
+
+class Database:
+    def __init__(self, url: str) -> None:
+        parsed = make_url(url)
+        connect_args: dict[str, object] = {}
+        engine_args: dict[str, object] = {}
+        is_sqlite = parsed.drivername.startswith("sqlite")
+        if is_sqlite:
+            connect_args["check_same_thread"] = False
+            if not parsed.database or parsed.database == ":memory:":
+                engine_args["poolclass"] = StaticPool
+            else:
+                database_path = Path(parsed.database)
+                if not database_path.is_absolute():
+                    database_path = Path.cwd() / database_path
+                database_path.parent.mkdir(parents=True, exist_ok=True)
+
+        self.engine: Engine = create_engine(
+            url,
+            connect_args=connect_args,
+            pool_pre_ping=True,
+            **engine_args,
+        )
+        Base.metadata.create_all(self.engine)
+        self.sessions = sessionmaker(
+            self.engine,
+            expire_on_commit=False,
+            class_=Session,
+        )

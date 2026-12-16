@@ -12,6 +12,12 @@ export default defineConfig({
     },
   },
   server: {
+    watch: {
+      ignored: [
+        "**/.code-sandbox/**",
+        "**/.export-build-*/**",
+      ],
+    },
     proxy: {
       "/api": "http://127.0.0.1:8000",
     },

@@ -6,6 +6,10 @@ __pycache__/
 
 frontend/node_modules/
 frontend/dist/
+frontend/.code-sandbox/
+data/
+*.db
+backend/evals/*-latest.json
 
 .env
 .env.*

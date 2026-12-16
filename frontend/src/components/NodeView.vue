@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, type Component } from "vue";
 
 import type { DropPosition } from "@/editor/pageOperations";
 import type {
@@ -7,12 +7,13 @@ import type {
   RuntimeScope,
 } from "@/runtime/usePageRuntime";
 import {
+  getComponentDefinition,
   getNodeShortName,
   resolveComponentProps,
   resolveComponentStyle,
 } from "@/registry/components";
 import { structuredStyleToCss } from "@/styles/pageStyle";
-import type { ComponentNode } from "@/types/page";
+import type { ComponentManifest, ComponentNode } from "@/types/page";
 
 const props = defineProps<{
   node: ComponentNode;
@@ -23,6 +24,8 @@ const props = defineProps<{
   scope?: RuntimeScope;
   interactive?: boolean;
   editable?: boolean;
+  customComponents?: Record<string, Component>;
+  customManifests?: Record<string, ComponentManifest>;
 }>();
 
 const emit = defineEmits<{
@@ -54,14 +57,39 @@ const tagByComponent: Record<string, string> = {
   Table: "div",
 };
 
-const componentName = computed(() => getNodeShortName(props.node));
+const customManifest = computed(
+  () => props.customManifests?.[props.node.componentId],
+);
+const customComponent = computed(
+  () => props.customComponents?.[props.node.componentId],
+);
+const registeredManifest = computed(
+  () =>
+    customManifest.value ??
+    getComponentDefinition(props.node),
+);
+const componentName = computed(
+  () => customManifest.value?.name ?? getNodeShortName(props.node),
+);
 const tag = computed(() => tagByComponent[componentName.value] ?? "div");
 
-const resolvedProps = computed(
-  () =>
-    props.runtime?.resolveNodeProps(props.node, props.scope) ??
-    resolveComponentProps(props.node),
-);
+const resolvedProps = computed(() => {
+  if (!customManifest.value) {
+    return (
+      props.runtime?.resolveNodeProps(props.node, props.scope) ??
+      resolveComponentProps(props.node)
+    );
+  }
+  const defaults = Object.fromEntries(
+    customManifest.value.props.map((prop) => [prop.name, prop.default]),
+  );
+  const bound = props.runtime?.resolveNodeProps(props.node, props.scope) ?? {};
+  return {
+    ...defaults,
+    ...props.node.props,
+    ...bound,
+  };
+});
 
 const style = computed(() => {
   const nextStyle = structuredStyleToCss(
@@ -139,6 +167,13 @@ const tableRows = computed(() => {
 });
 
 const text = computed(() => {
+  if (
+    registeredManifest.value &&
+    !customComponent.value &&
+    !(componentName.value in tagByComponent)
+  ) {
+    return `自定义组件 · ${registeredManifest.value.title}`;
+  }
   if (componentName.value === "Text") {
     return String(resolvedProps.value.text ?? "");
   }
@@ -185,8 +220,8 @@ function handleContextMenu(event: MouseEvent): void {
 
 <template>
   <component
-    :is="tag"
-    v-bind="attributes"
+    :is="customComponent ?? tag"
+    v-bind="customComponent ? resolvedProps : attributes"
     :class="classes"
     :style="style"
     :data-node-id="node.id"
@@ -200,7 +235,11 @@ function handleContextMenu(event: MouseEvent): void {
     @dragend.stop="emit('dragEnd')"
     @contextmenu.stop.prevent="handleContextMenu"
   >
-    <template v-if="componentName === 'Card'">
+    <template v-if="customComponent">
+      <slot />
+    </template>
+
+    <template v-else-if="componentName === 'Card'">
       <header v-if="resolvedProps.title" class="node__card-header">
         <h2>{{ resolvedProps.title }}</h2>
         <p v-if="resolvedProps.description">{{ resolvedProps.description }}</p>

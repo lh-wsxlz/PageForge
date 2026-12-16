@@ -31,7 +31,7 @@ from app.schemas.patch import (
     UpdateNodePropsOperation,
     UpdateNodeStyleOperation,
 )
-from app.services.component_registry import load_component_manifests
+from app.services.live_assets import runtime_components
 from app.services.page_revision import page_revision
 from app.services.page_validator import PageValidator
 
@@ -91,9 +91,9 @@ def _deep_merge(
 class PagePatchApplier:
     def __init__(self) -> None:
         self._validator = PageValidator()
-        self._manifests = load_component_manifests()
 
     def apply(self, page: PageDocument, patch: PagePatch) -> PatchApplyResult:
+        manifests = runtime_components()
         previous_revision = page_revision(page)
         if patch.base_revision != previous_revision:
             return self._failed(
@@ -115,6 +115,7 @@ class PagePatchApplier:
                     aliases,
                     id_mappings,
                     f"operations[{index}]",
+                    manifests,
                 )
         except PatchOperationError as error:
             return self._failed(previous_revision, issue=error.issue)
@@ -144,9 +145,17 @@ class PagePatchApplier:
         aliases: dict[str, str],
         id_mappings: dict[str, str],
         path: str,
+        manifests: dict[str, dict[str, Any]],
     ) -> None:
         if isinstance(operation, InsertNodeOperation):
-            self._insert_node(page, operation, aliases, id_mappings, path)
+            self._insert_node(
+                page,
+                operation,
+                aliases,
+                id_mappings,
+                path,
+                manifests,
+            )
         elif isinstance(operation, RemoveNodeOperation):
             node_id = self._resolve(operation.node_id, aliases)
             if node_id == page.root.id:
@@ -157,7 +166,7 @@ class PagePatchApplier:
             assert location is not None and location[1] is not None
             del location[1].children[location[2]]
         elif isinstance(operation, MoveNodeOperation):
-            self._move_node(page, operation, aliases, path)
+            self._move_node(page, operation, aliases, path, manifests)
         elif isinstance(operation, UpdateNodePropsOperation):
             node = self._node(page, operation.node_id, aliases, f"{path}.nodeId")
             node.props.update(deepcopy(operation.props))
@@ -214,6 +223,7 @@ class PagePatchApplier:
         aliases: dict[str, str],
         id_mappings: dict[str, str],
         path: str,
+        manifests: dict[str, dict[str, Any]],
     ) -> None:
         temp_key = self._alias_key(operation.temp_id)
         if temp_key in aliases or _location(page.root, temp_key):
@@ -222,7 +232,7 @@ class PagePatchApplier:
         target_id = self._resolve(operation.target_id, aliases)
         target = self._node(page, target_id, aliases, f"{path}.targetId")
         if operation.position == "inside":
-            manifest = self._manifests.get(target.component_id)
+            manifest = manifests.get(target.component_id)
             if manifest is None:
                 self._error("unknown_component", f"{path}.targetId")
             assert manifest is not None
@@ -241,7 +251,7 @@ class PagePatchApplier:
                 "root_component_not_insertable",
                 f"{path}.node.componentId",
             )
-        if operation.node.component_id not in self._manifests:
+        if operation.node.component_id not in manifests:
             self._error("unknown_component", f"{path}.node.componentId")
 
         node = self._node_from_draft(page, operation.node)
@@ -267,6 +277,7 @@ class PagePatchApplier:
         operation: MoveNodeOperation,
         aliases: dict[str, str],
         path: str,
+        manifests: dict[str, dict[str, Any]],
     ) -> None:
         node_id = self._resolve(operation.node_id, aliases)
         target_id = self._resolve(operation.target_id, aliases)
@@ -287,7 +298,7 @@ class PagePatchApplier:
             self._error("move_into_descendant", f"{path}.targetId")
 
         if operation.position == "inside":
-            manifest = self._manifests.get(target[0].component_id)
+            manifest = manifests.get(target[0].component_id)
             if manifest is None or not manifest["acceptsChildren"]:
                 self._error("target_does_not_accept_children", f"{path}.targetId")
         elif target[1] is None:

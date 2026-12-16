@@ -16,11 +16,13 @@ const props = defineProps<{
   error: string;
   notice: string;
   selectedLabel: string;
+  canCancel: boolean;
 }>();
 
 const emit = defineEmits<{
   toggle: [];
   run: [instruction: string];
+  cancel: [];
   confirm: [];
   discard: [];
 }>();
@@ -236,6 +238,14 @@ function usePrompt(prompt: string): void {
                 <span>{{ step.message }}</span>
               </li>
             </ol>
+            <button
+              v-if="canCancel"
+              class="agent-cancel-button"
+              type="button"
+              @click="emit('cancel')"
+            >
+              取消运行
+            </button>
           </div>
         </div>
 

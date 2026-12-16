@@ -125,7 +125,9 @@ export async function generateAgentPatchStream(
   let result: AgentRunResult | null = null;
   let streamError = "";
   await consumeSse(response, (event, data) => {
-    if (event === "trace") {
+    if (event === "run") {
+      onEvent({ event: "run", data: data as { runId: string } });
+    } else if (event === "trace") {
       onEvent({ event: "trace", data: data as AgentTraceStep });
     } else if (event === "result") {
       result = data as AgentRunResult;
@@ -151,6 +153,22 @@ export async function generateAgentPatchStream(
     throw new Error("Agent 流结束但没有返回结果。");
   }
   return result;
+}
+
+export async function cancelAgentRun(
+  runId: string,
+): Promise<{ runId: string; status: string }> {
+  const response = await fetch(
+    `${apiBase}/api/agent/runs/${encodeURIComponent(runId)}/cancel`,
+    { method: "POST" },
+  );
+  if (!response.ok) {
+    throw new Error(`取消 Agent 运行失败（${response.status}）`);
+  }
+  return (await response.json()) as {
+    runId: string;
+    status: string;
+  };
 }
 
 export function applyPagePatch(

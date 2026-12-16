@@ -4,7 +4,7 @@ PageForge Agent 是一个面向 Vue 3 的 AI 原生页面生成工作台。Agent
 
 ## 当前进度
 
-M0–M2.5A 已经完成，M3.1 的确定性 Agent 基础已经接入。当前版本提供可视化编辑器、页面行为运行时、稳定的组件和样式契约，以及可由 LangGraph 编排的 PagePatch 应用层：
+M0–M6 已经完成。M7 多 Agent 视觉评审保留为可选实验，当前没有出现必须拆成独立子图的度量依据，因此不启用。当前版本已经形成从页面编辑、Agent 生成、持久化、代码导出、自定义组件到记忆和评测的完整闭环：
 
 - Vue 3 组件注册表与递归页面渲染器。
 - 组件定义、组件预设与页面实例分离，使用稳定 ID 和版本引用。
@@ -18,6 +18,13 @@ M0–M2.5A 已经完成，M3.1 的确定性 Agent 基础已经接入。当前版
 - OpenAI 兼容模型的 Function Calling 工具循环，可检索组件、预设和样式，并预校验 Patch。
 - 画布内 Agent 指令台、结构化 Diff、Graph 轨迹和人工确认应用。
 - Agent 执行过程的 SSE 实时推送，生成期间可查看每个 Graph 节点进度。
+- SQLAlchemy 数据模型与仓储，支持页面版本、回滚、组件版本、预设、Design Token、运行记录和记忆。
+- Redis 运行状态接口，支持运行查询、事件回放、幂等、取消和中断恢复；未配置 Redis 时使用内存实现。
+- Design Token 管理面板，颜色与边框样式可通过 `var(--pf-...)` 引用全局变量。
+- 自定义组件工坊：Agent 生成或手动编辑受控 `CodePatch`，经过安全扫描、Vue 类型检查和 Vite 构建后保存版本。
+- 隔离 iframe 预览，使用无同源权限和 CSP `connect-src 'none'` 阻止访问宿主数据与外部网络。
+- 确定性 Vue 3 工程导出，包含页面 Schema、运行时、组件、Token 和自定义组件源码，并通过真实 Vite 构建测试。
+- 项目级任务总结、偏好、去重、检索、过期清理和任务摘要压缩。
 - 从组件库向画布拖入组件，支持嵌套、移动和排序。
 - 根据组件 Manifest 自动生成属性编辑控件。
 - 通过右键菜单复制、上移、下移或删除节点。
@@ -38,7 +45,7 @@ M0–M2.5A 已经完成，M3.1 的确定性 Agent 基础已经接入。当前版
 - `get_style_catalog`：读取结构化样式 Schema、阴影和动画枚举。
 - `validate_page_patch`：在提交前校验 Patch 和整页语义。
 
-模型不能直接访问宿主文件系统、Shell、任意源码执行或密钥。后续自定义代码组件仍按 M5 的隔离沙箱和 `CodePatch` 路线实现。
+模型不能直接访问宿主文件系统、Shell、任意源码执行或密钥。源码组件只能通过 M5 的受控 `CodePatch` 与隔离沙箱进入项目。
 
 组件资产接口：
 
@@ -51,7 +58,20 @@ M0–M2.5A 已经完成，M3.1 的确定性 Agent 基础已经接入。当前版
 - `POST /api/agent/generate`：运行单 LangGraph，返回待确认的 Patch、Diff、执行轨迹和修复次数。
 - `POST /api/agent/generate/stream`：使用 SSE 逐节点返回执行轨迹，最后返回完整 Agent 结果。
 
-M3.1 的“应用”是确定性语义应用，不会写入数据库；前端在用户确认后使用返回的新页面替换当前页面。持久化和版本历史在 M4 接入。
+页面应用、手动编辑和 Agent 应用都会写入 SQLAlchemy 仓储；每次 Revision 变化生成页面版本，用户可以在版本面板恢复云端历史或本地快照。
+
+更多持久化与运行接口：
+
+- `GET /api/workspace`：读取当前项目页面、版本、预设和 Design Token。
+- `POST /api/pages/save`：保存页面，Revision 变化时生成版本。
+- `GET /api/pages/{pageId}/versions`、`POST /api/pages/{pageId}/rollback`：查询与回滚页面版本。
+- `POST /api/assets/presets/sync`、`POST /api/assets/tokens/sync`：同步浏览器资产到后端。
+- `GET /api/agent/runs/{runId}`、`GET /api/agent/runs/{runId}/events`：查看运行和 SSE 事件。
+- `POST /api/agent/runs/{runId}/cancel`、`POST /api/agent/runs/{runId}/resume`：取消或恢复运行。
+- `POST /api/export`：下载可独立构建的 Vue 3 工程 ZIP。
+- `GET/POST/DELETE /api/custom-components...`：自定义组件版本、CodePatch 校验和删除。
+- `POST /api/agent/component/generate`：生成待确认的组件 CodePatch。
+- `GET/POST /api/memory`、`POST /api/memory/compress`：项目记忆管理。
 
 前端开发服务器会把 `/api` 代理到 `http://127.0.0.1:8000`。启动前后端后，可以直接在画布底部的 Page Agent 中输入“在这里添加一个按钮”“把页面改名为订单中心”或“用现有组件做一个登录页面”，检查 Diff 后应用修改。
 
@@ -105,6 +125,36 @@ OPENAI_MODEL=deepseek-v4.1-flash
 ```
 
 也可以使用 `AGENT_MODEL_API_KEY`、`AGENT_MODEL_BASE_URL`、`AGENT_MODEL_NAME` 覆盖对应配置。修改配置后需要重启后端。`GET /api/health` 会返回当前模型名称；需要强制离线演示时设置 `AGENT_MODEL_PROVIDER=fake`。
+
+### MySQL 与 Redis
+
+数据库层统一使用 SQLAlchemy。开发环境未配置数据库时自动使用 `data/pageforge.db` 的 SQLite；MySQL 通过 `DATABASE_URL` 切换，不需要修改仓储代码：
+
+```dotenv
+DATABASE_URL=mysql+pymysql://pageforge:password@127.0.0.1:3306/pageforge?charset=utf8mb4
+REDIS_URL=redis://127.0.0.1:6379/0
+```
+
+未配置 `REDIS_URL` 时，运行状态、取消、幂等和事件流使用进程内实现；多进程部署应配置真实 Redis。数据库表在应用启动时由 SQLAlchemy 元数据创建。
+
+切换真实 MySQL/Redis 后可运行存储往返检查，脚本会临时写入并清理验证数据：
+
+```powershell
+python backend\scripts\verify_storage.py
+```
+
+## 导出与组件工坊
+
+工作台工具栏的“导出 Vue”会下载完整单页面工程。导出内容由 `ProjectExportService` 确定性生成，并在自动化测试中执行 `vue-tsc` 和 Vite 构建。
+
+“组件工坊”支持：
+
+- 输入描述，由 Agent 生成待确认的 `CodePatch`。
+- 手动新增文件并直接编辑 `.vue`、`.ts`、`.css` 源码。
+- 只允许 `vue` 与同一 Patch 内的相对导入，禁止网络、存储、Cookie、动态代码、Node API、Shell 和外部 URL。
+- 保存前在独立目录执行 `vue-tsc` 与 Vite 构建。
+- 通过无同源权限的隔离 iframe 预览编译结果。
+- 管理组件版本、更新与删除；保存后的组件会进入页面组件库和 Agent 检索目录。
 
 ## 启动前端
 
@@ -163,7 +213,7 @@ $env:BASE_URL="http://127.0.0.1:5173"
 npm run test:e2e
 ```
 
-端到端测试覆盖拖入组件、属性编辑、撤销、重做、右键复制、页面快照和自动保存刷新。
+端到端测试覆盖拖入组件、属性编辑、撤销、重做、页面快照、Design Token、预设同步、组件工坊 CodePatch、沙箱构建预览、Agent Patch 和登录页生成。
 
 ## Agent 评测
 
@@ -182,4 +232,12 @@ python backend\scripts\evaluate_agent.py --model configured --output backend\eva
 ```
 
 报告包括整组通过率、Patch Schema 通过率、Patch 应用率、受保护节点误改率、平均修复次数以及 P50/P95 延迟。当前假模型仅用于测量工作流和回归基线，不代表真实模型的生成质量。
+
+故障注入评测包含 10 条非法 Patch、过期 Revision、非法树操作、未知组件/预设和错误绑定案例：
+
+```powershell
+python backend\scripts\evaluate_faults.py
+```
+
+当前确定性故障集检测率为 `10/10`。自动化测试覆盖 SQLAlchemy 持久化、Redis 适配器、导出构建、代码沙箱、记忆压缩和故障回归。
 

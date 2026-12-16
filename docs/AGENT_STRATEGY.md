@@ -1,6 +1,8 @@
 # PageForge Agent 策略草案
 
-状态：核心策略已确认；M3.1 的 PagePatch、Revision、确定性应用器、Diff、单 LangGraph、FakeAgentModel 和真实模型适配器已实现。真实模型使用 OpenAI 兼容的 Function Calling 工具循环，默认仍由 FakeAgentModel 提供无密钥演示。
+状态：核心策略已确认并落地。M3 页面 Agent、M4 持久化与运行状态、M5 受控组件/CodePatch/导出、M6 记忆与评测已经实现；M7 多 Agent 视觉评审保留为可选实验，当前没有可度量的独立子问题支持引入多 Agent。
+
+M5 没有突破 M3 的安全边界：页面 Agent 仍只输出 `PagePatch`；源码只能通过独立 `CodePatch` 进入白名单文件与隔离目录，导入只允许 `vue` 和同一补丁内的相对文件，保存前必须通过 Vue 类型检查与 Vite 构建，预览运行在无同源权限且禁止网络连接的 iframe 中。
 
 ## 1. 项目定位
 

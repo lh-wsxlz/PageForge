@@ -72,6 +72,7 @@ export interface AgentAssetSummary {
 export interface AgentRunResult {
   status: "awaiting_confirmation" | "failed";
   baseRevision: string;
+  runId?: string;
   plan?: AgentPlan;
   patch?: PagePatch;
   diff?: PatchDiff;
@@ -85,6 +86,7 @@ export interface AgentRunResult {
 }
 
 export type AgentStreamEvent =
+  | { event: "run"; data: { runId: string } }
   | { event: "trace"; data: AgentTraceStep }
   | { event: "result"; data: AgentRunResult }
   | { event: "error"; data: { message: string } };

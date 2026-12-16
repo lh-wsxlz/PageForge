@@ -213,3 +213,11 @@ export interface ComponentDocument {
   presets: ComponentPreset[];
 }
 
+export interface DesignTokenAsset {
+  id: string;
+  label: string;
+  category: string;
+  value: string;
+  version: number;
+}
+

@@ -2,7 +2,11 @@ import json
 
 from app.agent.graph import AgentRunService
 from app.agent.models import FakeAgentModel
-from app.schemas.agent import AgentRequest, AgentRunStatus
+from app.schemas.agent import (
+    AgentMemorySummary,
+    AgentRequest,
+    AgentRunStatus,
+)
 from app.schemas.page import PageDocument
 from app.schemas.patch import PagePatch
 from app.services.component_registry import EXAMPLE_PAGE_PATH
@@ -174,6 +178,35 @@ def test_agent_service_streams_each_graph_node_then_result() -> None:
     ]
     assert events[-1][0] == "result"
     assert events[-1][1].status == AgentRunStatus.AWAITING_CONFIRMATION
+
+
+def test_graph_injects_retrieved_memories_into_model_context() -> None:
+    seen = []
+
+    class MemoryAwareModel(FakeAgentModel):
+        def plan(self, context):
+            seen.extend(context.memories)
+            return super().plan(context)
+
+    result = AgentRunService(
+        MemoryAwareModel(),
+        memory_provider=lambda _: [
+            AgentMemorySummary(
+                id=7,
+                kind="preference",
+                content="以后按钮默认使用主色",
+            )
+        ],
+    ).run(
+        AgentRequest(
+            page=load_page(),
+            instruction="把页面改名为记忆页面",
+        )
+    )
+
+    assert result.status == AgentRunStatus.AWAITING_CONFIRMATION
+    assert seen[0].id == 7
+    assert seen[0].kind == "preference"
 
 
 def test_graph_repairs_one_invalid_patch_then_succeeds() -> None:

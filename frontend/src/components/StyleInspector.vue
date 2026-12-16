@@ -2,6 +2,10 @@
 import { computed, ref, watch } from "vue";
 
 import { resolveComponentStyle } from "@/registry/components";
+import {
+  designTokenReference,
+  designTokens,
+} from "@/registry/designTokens";
 import type { ComponentNode, StructuredStyle } from "@/types/page";
 
 const props = defineProps<{
@@ -15,6 +19,9 @@ const emit = defineEmits<{
 
 const displayName = ref("");
 const effectiveStyle = computed(() => resolveComponentStyle(props.node));
+const colorTokens = computed(() =>
+  designTokens.value.filter((token) => token.category === "color"),
+);
 
 watch(
   () => props.node.displayName,
@@ -41,6 +48,37 @@ function valueAt(path: string[]): string {
 
 function updatePath(path: string[], value: unknown, label: string): void {
   emit("updateStyle", path, value, label);
+}
+
+function colorPickerValue(path: string[], fallback: string): string {
+  const value = valueAt(path);
+  if (value.startsWith("var(")) {
+    const token = designTokens.value.find(
+      (item) => designTokenReference(item.id) === value,
+    );
+    return token?.value ?? fallback;
+  }
+  return value || fallback;
+}
+
+function selectedTokenId(path: string[]): string {
+  const value = valueAt(path);
+  return (
+    designTokens.value.find(
+      (token) => designTokenReference(token.id) === value,
+    )?.id ?? ""
+  );
+}
+
+function updateColorToken(
+  path: string[],
+  event: Event,
+  label: string,
+): void {
+  const tokenId = (event.target as HTMLSelectElement).value;
+  if (tokenId) {
+    updatePath(path, designTokenReference(tokenId), label);
+  }
 }
 
 function updateText(
@@ -90,7 +128,7 @@ function updateDisplayName(): void {
         <span class="style-color-control">
           <input
             type="color"
-            :value="valueAt(['background', 'color']) || '#ffffff'"
+            :value="colorPickerValue(['background', 'color'], '#ffffff')"
             @input="updateText(['background', 'color'], $event, '修改背景色')"
           />
           <code>{{ valueAt(["background", "color"]) || "自动" }}</code>
@@ -102,7 +140,7 @@ function updateDisplayName(): void {
         <span class="style-color-control">
           <input
             type="color"
-            :value="valueAt(['typography', 'color']) || '#172026'"
+            :value="colorPickerValue(['typography', 'color'], '#172026')"
             @input="updateText(['typography', 'color'], $event, '修改文字颜色')"
           />
           <code>{{ valueAt(["typography", "color"]) || "自动" }}</code>
@@ -165,11 +203,68 @@ function updateDisplayName(): void {
         <span class="style-color-control">
           <input
             type="color"
-            :value="valueAt(['border', 'color']) || '#d7dce2'"
+            :value="colorPickerValue(['border', 'color'], '#d7dce2')"
             @input="updateText(['border', 'color'], $event, '修改边框颜色')"
           />
           <code>{{ valueAt(["border", "color"]) || "自动" }}</code>
         </span>
+      </label>
+
+      <label class="style-field">
+        <span>背景 Token</span>
+        <select
+          :value="selectedTokenId(['background', 'color'])"
+          @change="
+            updateColorToken(
+              ['background', 'color'],
+              $event,
+              '使用背景 Token',
+            )
+          "
+        >
+          <option value="">自定义颜色</option>
+          <option v-for="token in colorTokens" :key="token.id" :value="token.id">
+            {{ token.label }} / {{ token.value }}
+          </option>
+        </select>
+      </label>
+
+      <label class="style-field">
+        <span>文字 Token</span>
+        <select
+          :value="selectedTokenId(['typography', 'color'])"
+          @change="
+            updateColorToken(
+              ['typography', 'color'],
+              $event,
+              '使用文字 Token',
+            )
+          "
+        >
+          <option value="">自定义颜色</option>
+          <option v-for="token in colorTokens" :key="token.id" :value="token.id">
+            {{ token.label }} / {{ token.value }}
+          </option>
+        </select>
+      </label>
+
+      <label class="style-field">
+        <span>边框 Token</span>
+        <select
+          :value="selectedTokenId(['border', 'color'])"
+          @change="
+            updateColorToken(
+              ['border', 'color'],
+              $event,
+              '使用边框 Token',
+            )
+          "
+        >
+          <option value="">自定义颜色</option>
+          <option v-for="token in colorTokens" :key="token.id" :value="token.id">
+            {{ token.label }} / {{ token.value }}
+          </option>
+        </select>
       </label>
 
       <label class="style-field">

@@ -11,8 +11,8 @@ from app.schemas.page import (
 )
 from app.services.component_registry import (
     load_component_manifests,
-    load_component_presets,
 )
+from app.services.live_assets import runtime_components, runtime_presets
 
 
 def walk_nodes(node: ComponentNode, path: str = "root") -> Iterator[tuple[str, ComponentNode]]:
@@ -23,12 +23,16 @@ def walk_nodes(node: ComponentNode, path: str = "root") -> Iterator[tuple[str, C
 
 class PageValidator:
     def __init__(self) -> None:
-        self._manifests: dict[str, dict[str, Any]] = load_component_manifests()
-        self._presets: dict[str, dict[str, Any]] = load_component_presets()
+        self._static_manifests = load_component_manifests()
 
     def validate(self, page: PageDocument) -> ValidationResult:
         issues: list[ValidationIssue] = []
         nodes: dict[str, ComponentNode] = {}
+        manifests = runtime_components()
+        presets = {
+            preset["id"]: preset
+            for preset in runtime_presets()
+        }
 
         if page.target != "vue3":
             issues.append(
@@ -60,7 +64,7 @@ class PageValidator:
             else:
                 nodes[node.id] = node
 
-            manifest = self._manifests.get(node.component_id)
+            manifest = manifests.get(node.component_id)
             if manifest is None:
                 issues.append(
                     ValidationIssue(
@@ -99,7 +103,7 @@ class PageValidator:
                 )
 
             self._validate_props(node, path, manifest, issues)
-            self._validate_preset(node, path, issues)
+            self._validate_preset(node, path, presets, issues)
 
         for binding_key in page.behaviors.bindings:
             node_id, separator, prop_name = binding_key.partition(".")
@@ -128,7 +132,7 @@ class PageValidator:
                 )
                 continue
 
-            manifest = self._manifests.get(node.component_id, {})
+            manifest = manifests.get(node.component_id, {})
             prop_names = {
                 prop["name"] for prop in manifest.get("props", [])
             }
@@ -168,7 +172,7 @@ class PageValidator:
                 )
                 continue
 
-            manifest = self._manifests.get(node.component_id, {})
+            manifest = manifests.get(node.component_id, {})
             if event_name not in manifest.get("events", []):
                 issues.append(
                     ValidationIssue(
@@ -238,6 +242,7 @@ class PageValidator:
         self,
         node: ComponentNode,
         path: str,
+        presets: dict[str, dict[str, Any]],
         issues: list[ValidationIssue],
     ) -> None:
         if not node.preset_id and not node.preset_version:
@@ -254,7 +259,7 @@ class PageValidator:
             )
             return
 
-        preset = self._presets.get(node.preset_id)
+        preset = presets.get(node.preset_id)
         if preset is None:
             if node.preset_id.startswith("preset.custom."):
                 return

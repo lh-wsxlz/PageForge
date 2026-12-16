@@ -5,6 +5,12 @@ from copy import deepcopy
 from typing import Protocol
 
 from app.schemas.agent import AgentContext, AgentPlan
+from app.schemas.component import (
+    CodePatchRequest,
+    ComponentFilePatch,
+    ComponentPropDefinition,
+    CustomComponentManifest,
+)
 from app.schemas.page import ComponentNode
 from app.schemas.patch import PagePatch
 from app.services.component_registry import load_component_manifests
@@ -394,4 +400,129 @@ class FakeAgentModel:
                 "summary": plan.summary,
                 "operations": operations,
             }
+        )
+
+    def generate_component(
+        self,
+        instruction: str,
+        existing: CodePatchRequest | None = None,
+    ) -> CodePatchRequest:
+        if not any(
+            word in instruction.casefold()
+            for word in ("登录", "login")
+        ):
+            raise AgentModelError(
+                "FakeAgentModel 目前只支持生成登录卡片组件。"
+            )
+
+        if existing is not None:
+            component_id = existing.manifest.id
+            parts = [
+                int(part)
+                for part in existing.manifest.version.split(".")
+            ]
+            parts[2] += 1
+            version = ".".join(str(part) for part in parts)
+            base_version = existing.manifest.version
+        else:
+            component_id = "custom.login-panel"
+            version = "1.0.0"
+            base_version = None
+
+        manifest = CustomComponentManifest(
+            id=component_id,
+            version=version,
+            name="LoginPanel",
+            title="登录面板",
+            description="可复用的受控登录卡片组件。",
+            accepts_children=True,
+            props=[
+                ComponentPropDefinition(
+                    name="title",
+                    label="标题",
+                    type="string",
+                    default="欢迎回来",
+                ),
+                ComponentPropDefinition(
+                    name="description",
+                    label="说明",
+                    type="string",
+                    default="登录后继续管理你的页面。",
+                ),
+            ],
+            entry_file="index.vue",
+        )
+        return CodePatchRequest(
+            base_version=base_version,
+            summary=f"生成或更新登录面板组件 v{version}。",
+            manifest=manifest,
+            files=[
+                ComponentFilePatch(
+                    path="index.vue",
+                    content="""<template>
+  <section class="login-panel">
+    <header>
+      <span>PAGEFORGE ACCESS</span>
+      <h2>{{ title }}</h2>
+      <p>{{ description }}</p>
+    </header>
+    <div class="login-panel__body">
+      <slot />
+    </div>
+  </section>
+</template>
+
+<script setup lang="ts">
+import "./style.css";
+
+withDefaults(
+  defineProps<{
+    title?: string;
+    description?: string;
+  }>(),
+  {
+    title: "欢迎回来",
+    description: "登录后继续管理你的页面。",
+  },
+);
+</script>
+""",
+                ),
+                ComponentFilePatch(
+                    path="style.css",
+                    content=""".login-panel {
+  width: min(100%, 420px);
+  padding: 28px;
+  background: #ffffff;
+  border: 1px solid #dfe5e8;
+  border-radius: 18px;
+  box-shadow: 0 18px 48px rgba(23, 32, 38, 0.12);
+}
+
+.login-panel header {
+  display: grid;
+  gap: 8px;
+}
+
+.login-panel header span {
+  color: #2455e6;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+}
+
+.login-panel h2,
+.login-panel p {
+  margin: 0;
+}
+
+.login-panel p {
+  color: #667780;
+}
+
+.login-panel__body {
+  margin-top: 22px;
+}
+""",
+                ),
+            ],
         )

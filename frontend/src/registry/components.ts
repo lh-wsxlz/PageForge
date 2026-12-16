@@ -2,6 +2,7 @@ import componentJson from "@contracts/components.json";
 import { computed, ref } from "vue";
 
 import { mergeStructuredStyles } from "@/styles/pageStyle";
+import type { CustomComponentManifest } from "@/types/component";
 import type {
   ComponentDocument,
   ComponentManifest,
@@ -21,6 +22,7 @@ export const componentById = new Map(
 export const componentByName = new Map(
   componentManifests.map((component) => [component.name, component]),
 );
+export const componentCatalogRevision = ref(0);
 const CUSTOM_PRESETS_KEY = "pageforge.component-presets.v1";
 const HIDDEN_PRESETS_KEY = "pageforge.hidden-component-presets.v1";
 
@@ -39,7 +41,7 @@ function loadStoredArray<T>(key: string): T[] {
 export const customComponentPresets = ref<ComponentPreset[]>(
   loadStoredArray<ComponentPreset>(CUSTOM_PRESETS_KEY),
 );
-const hiddenBuiltinPresetIds = ref<string[]>(
+export const hiddenBuiltinPresetIds = ref<string[]>(
   loadStoredArray<string>(HIDDEN_PRESETS_KEY),
 );
 
@@ -96,6 +98,32 @@ export function getDefaultProps(
   return Object.fromEntries(
     component.props.map((prop) => [prop.name, clone(prop.default)]),
   );
+}
+
+export function hasStoredPresetAssets(): boolean {
+  return (
+    typeof localStorage !== "undefined" &&
+    (localStorage.getItem(CUSTOM_PRESETS_KEY) !== null ||
+      localStorage.getItem(HIDDEN_PRESETS_KEY) !== null)
+  );
+}
+
+export function hydrateComponentPresetAssets(
+  presets: ComponentPreset[],
+  hiddenIds: string[],
+): void {
+  customComponentPresets.value = clone(presets);
+  hiddenBuiltinPresetIds.value = [...new Set(hiddenIds)];
+  if (typeof localStorage !== "undefined") {
+    localStorage.setItem(
+      CUSTOM_PRESETS_KEY,
+      JSON.stringify(customComponentPresets.value),
+    );
+    localStorage.setItem(
+      HIDDEN_PRESETS_KEY,
+      JSON.stringify(hiddenBuiltinPresetIds.value),
+    );
+  }
 }
 
 export function resolveComponentProps(
@@ -169,5 +197,50 @@ export function removeComponentPreset(presetId: string): void {
       JSON.stringify(hiddenBuiltinPresetIds.value),
     );
   }
+}
+
+export function registerCustomComponentManifest(
+  manifest: ComponentManifest | CustomComponentManifest,
+): void {
+  const normalized: ComponentManifest = {
+    id: manifest.id,
+    version: manifest.version,
+    name: manifest.name,
+    title: manifest.title,
+    description: manifest.description,
+    category: manifest.category,
+    acceptsChildren: manifest.acceptsChildren,
+    events: [...manifest.events],
+    props: manifest.props.map((prop) => ({
+      ...prop,
+      default: prop.default ?? null,
+    })),
+  };
+  const index = componentManifests.findIndex(
+    (item) => item.id === normalized.id,
+  );
+  if (index >= 0) {
+    componentManifests.splice(index, 1, normalized);
+  } else {
+    componentManifests.push(normalized);
+  }
+  componentById.set(normalized.id, normalized);
+  componentByName.set(normalized.name, normalized);
+  componentCatalogRevision.value += 1;
+}
+
+export function removeCustomComponentManifest(componentId: string): void {
+  const index = componentManifests.findIndex(
+    (item) => item.id === componentId,
+  );
+  if (index >= 0) {
+    componentManifests.splice(index, 1);
+  }
+  const component = componentById.get(componentId);
+  componentById.delete(componentId);
+  if (component) {
+    componentByName.delete(component.name);
+  }
+  componentCatalogRevision.value += 1;
 }
 

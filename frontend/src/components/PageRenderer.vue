@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, type Component } from "vue";
 
 import type { DropPosition } from "@/editor/pageOperations";
 import type {
   PageRuntimeApi,
   RuntimeScope,
 } from "@/runtime/usePageRuntime";
-import type { ComponentNode } from "@/types/page";
+import type { ComponentManifest, ComponentNode } from "@/types/page";
 
 import NodeView from "./NodeView.vue";
 
@@ -19,6 +19,8 @@ const props = defineProps<{
   interactive?: boolean;
   editable?: boolean;
   scope?: RuntimeScope;
+  customComponents?: Record<string, Component>;
+  customManifests?: Record<string, ComponentManifest>;
 }>();
 
 const emit = defineEmits<{
@@ -99,6 +101,8 @@ function forwardRuntimeEvent(
     :scope="item.scope"
     :interactive="interactive"
     :editable="editable"
+    :custom-components="customComponents"
+    :custom-manifests="customManifests"
     @select="emit('select', $event)"
     @drag-start="forwardDragStart"
     @drag-over="forwardDragOver"
@@ -117,6 +121,8 @@ function forwardRuntimeEvent(
       :interactive="interactive"
       :editable="editable"
       :scope="item.scope"
+      :custom-components="customComponents"
+      :custom-manifests="customManifests"
       @select="emit('select', $event)"
       @drag-start="forwardDragStart"
       @drag-over="forwardDragOver"

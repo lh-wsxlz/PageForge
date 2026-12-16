@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -9,6 +9,7 @@ from app.agent.models import AgentModel, AgentModelError
 from app.schemas.agent import (
     AgentAssetSummary,
     AgentContext,
+    AgentMemorySummary,
     AgentPageNodeSummary,
     AgentPlan,
     AgentRequest,
@@ -18,9 +19,10 @@ from app.schemas.agent import (
 )
 from app.schemas.page import ComponentNode, ValidationIssue
 from app.schemas.patch import PagePatch, PatchApplyResult
-from app.services.component_registry import (
-    search_component_manifests,
-    search_component_presets,
+from app.services.live_assets import (
+    runtime_tokens,
+    search_runtime_components,
+    search_runtime_presets,
 )
 from app.services.page_patch import PagePatchApplier
 from app.services.page_revision import page_revision
@@ -70,7 +72,13 @@ def _page_tree(
     return items
 
 
-def build_agent_graph(model: AgentModel):
+MemoryProvider = Callable[[str], list[AgentMemorySummary]]
+
+
+def build_agent_graph(
+    model: AgentModel,
+    memory_provider: MemoryProvider | None = None,
+):
     applier = PagePatchApplier()
 
     def normalize_request(state: AgentGraphState) -> AgentGraphState:
@@ -108,6 +116,11 @@ def build_agent_graph(model: AgentModel):
             selected_node_id=selected_id,
             base_revision=state["base_revision"],
             page_tree=_page_tree(request.page.root),
+            memories=(
+                memory_provider(request.instruction)[:8]
+                if memory_provider
+                else []
+            ),
         )
         return {
             "context": context,
@@ -121,12 +134,10 @@ def build_agent_graph(model: AgentModel):
 
     def retrieve_assets(state: AgentGraphState) -> AgentGraphState:
         context = state["context"]
-        components = search_component_manifests(context.instruction)
-        presets = []
-        for component in components:
-            presets.extend(
-                search_component_presets(str(component["title"]))
-            )
+        components = search_runtime_components(context.instruction)
+        presets = search_runtime_presets(context.instruction)
+        if not presets:
+            presets = search_runtime_presets("")[:12]
 
         assets_by_key = {
             f"component:{component['id']}": AgentAssetSummary(
@@ -148,6 +159,19 @@ def build_agent_graph(model: AgentModel):
                 for preset in presets[:12]
             }
         )
+        assets_by_key.update(
+            {
+                f"token:{token['id']}": AgentAssetSummary(
+                    id=token["id"],
+                    kind="token",
+                    title=token["label"],
+                    description=(
+                        f"{token['category']} / {token['cssVariable']}"
+                    ),
+                )
+                for token in runtime_tokens()
+            }
+        )
         assets = list(assets_by_key.values())
         updated_context = context.model_copy(update={"assets": assets})
         return {
@@ -156,7 +180,7 @@ def build_agent_graph(model: AgentModel):
                 state,
                 "retrieve_assets",
                 "ok",
-                f"检索到 {len(assets)} 个组件或预设。",
+                f"检索到 {len(assets)} 个组件、预设或 Token。",
             ),
         }
 
@@ -297,8 +321,12 @@ def build_agent_graph(model: AgentModel):
 
 
 class AgentRunService:
-    def __init__(self, model: AgentModel) -> None:
-        self._graph = build_agent_graph(model)
+    def __init__(
+        self,
+        model: AgentModel,
+        memory_provider: MemoryProvider | None = None,
+    ) -> None:
+        self._graph = build_agent_graph(model, memory_provider)
 
     def run(self, request: AgentRequest) -> AgentRunResult:
         state = self._graph.invoke(

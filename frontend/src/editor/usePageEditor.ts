@@ -29,6 +29,13 @@ const HISTORY_LIMIT = 50;
 const SNAPSHOT_LIMIT = 12;
 
 export type AutosaveStatus = "pending" | "saved";
+
+export function hasStoredPage(): boolean {
+  return (
+    typeof localStorage !== "undefined" &&
+    localStorage.getItem(PAGE_STORAGE_KEY) !== null
+  );
+}
 export type DragPayload =
   | { type: "catalog"; componentId: string }
   | { type: "preset"; presetId: string }

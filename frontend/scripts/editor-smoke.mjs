@@ -139,6 +139,41 @@ try {
   await page.getByRole("button", { name: "保存预设" }).click();
   await page.getByText("更新后的 E2E 预设说明").waitFor();
 
+  assert(
+    await page.getByRole("button", { name: "导出 Vue" }).isVisible(),
+    "The Vue export action is not visible.",
+  );
+
+  await page.getByRole("tab", { name: "Token" }).click();
+  await page.getByLabel("Token 名称").fill("E2E 强调色");
+  await page.getByLabel("Token ID").fill("color.e2e");
+  await page.getByLabel("Token 值").fill("#ff6a3d");
+  await page.getByRole("button", { name: "添加", exact: true }).click();
+  await page.getByText("E2E 强调色", { exact: true }).waitFor();
+  await page.getByRole("tab", { name: "组件" }).click();
+
+  await page.getByRole("button", { name: "组件工坊" }).click();
+  const componentStudio = page.getByRole("dialog", { name: "组件工坊" });
+  await componentStudio
+    .getByLabel("描述要生成的自定义组件")
+    .fill("生成一个登录卡片组件");
+  await componentStudio
+    .getByRole("button", { name: "Agent 生成 CodePatch" })
+    .click();
+  await componentStudio
+    .getByText("Agent 已返回待确认 CodePatch，请检查后验证并保存。")
+    .waitFor({ timeout: 10000 });
+  await componentStudio
+    .getByRole("button", { name: "确认并保存" })
+    .click();
+  await componentStudio
+    .getByText(/已保存 custom\.login-panel/)
+    .waitFor({ timeout: 60000 });
+  await componentStudio
+    .locator("iframe.component-preview-frame")
+    .waitFor({ timeout: 10000 });
+  await componentStudio.getByRole("button", { name: "关闭" }).click();
+
   const resizeHandle = page.locator(".node-resize-handle");
   const resizeBox = await resizeHandle.boundingBox();
   assert(Boolean(resizeBox), "The selected node resize handle is not visible.");
@@ -219,7 +254,7 @@ try {
   );
 
   console.log(
-    "E2E smoke passed: editor, presets, styles, runtime, Agent patch and login generation.",
+    "E2E smoke passed: editor, presets, tokens, component studio, styles, runtime, Agent patch and login generation.",
   );
 } finally {
   await browser.close();

@@ -10,37 +10,71 @@ import {
 
 import samplePageJson from "@contracts/examples/welcome-page.json";
 
-import { applyPagePatch, generateAgentPatchStream } from "@/agent/agentApi";
+import {
+  applyPagePatch,
+  cancelAgentRun,
+  generateAgentPatchStream,
+} from "@/agent/agentApi";
 import AgentStudio from "@/components/AgentStudio.vue";
+import ComponentStudio from "@/components/ComponentStudio.vue";
+import DesignTokenPanel from "@/components/DesignTokenPanel.vue";
 import NodeContextMenu from "@/components/NodeContextMenu.vue";
 import PageRenderer from "@/components/PageRenderer.vue";
 import PresetEditorModal from "@/components/PresetEditorModal.vue";
 import PropertyField from "@/components/PropertyField.vue";
 import StyleInspector from "@/components/StyleInspector.vue";
-import { usePageEditor } from "@/editor/usePageEditor";
+import { listCustomComponents } from "@/components/componentApi";
+import { hasStoredPage, usePageEditor } from "@/editor/usePageEditor";
 import { findNodeLocation } from "@/editor/pageOperations";
 import {
   allComponentPresets,
   componentById,
+  componentCatalogRevision,
   componentManifests,
+  customComponentPresets,
   getComponentDefinition,
   getNodeShortName,
   getNodeTypeLabel,
+  hasStoredPresetAssets,
+  hiddenBuiltinPresetIds,
+  hydrateComponentPresetAssets,
+  registerCustomComponentManifest,
+  removeCustomComponentManifest,
   removeComponentPreset,
   upsertComponentPreset,
 } from "@/registry/components";
+import {
+  designTokenCssVariables,
+  designTokens,
+  hasStoredDesignTokens,
+  hydrateDesignTokens,
+  removeDesignToken,
+  upsertDesignToken,
+} from "@/registry/designTokens";
 import { usePageRuntime } from "@/runtime/usePageRuntime";
 import type {
   AgentRunResult,
   AgentTraceStep,
 } from "@/types/agent";
+import type { CustomComponentManifest } from "@/types/component";
 import type {
   ComponentManifest,
   ComponentNode,
   ComponentProp,
   ComponentPreset,
+  DesignTokenAsset,
   PageDocument,
 } from "@/types/page";
+import type { PageVersionItem } from "@/types/workspace";
+import {
+  exportProject,
+  getPageVersions,
+  getWorkspace,
+  rollbackPageVersion,
+  savePageToServer,
+  syncDesignTokens,
+  syncPresetAssets,
+} from "@/workspace/workspaceApi";
 
 const pageEditor = usePageEditor(samplePageJson as unknown as PageDocument);
 const {
@@ -88,9 +122,10 @@ const {
 } = pageRuntime;
 
 const viewMode = ref<"edit" | "run" | "schema">("edit");
-const assetMode = ref<"components" | "presets">("components");
+const assetMode = ref<"components" | "presets" | "tokens">("components");
 const catalogQuery = ref("");
 const snapshotOpen = ref(false);
+const componentStudioOpen = ref(false);
 const contextMenu = ref<{ nodeId: string; x: number; y: number } | null>(null);
 const presetModal = ref<{
   preset?: ComponentPreset;
@@ -105,6 +140,12 @@ const agentResult = ref<AgentRunResult | null>(null);
 const agentError = ref("");
 const agentNotice = ref("");
 const agentTrace = ref<AgentTraceStep[]>([]);
+const agentRunId = ref<string | null>(null);
+const serverVersions = ref<PageVersionItem[]>([]);
+const serverVersionsLoading = ref(false);
+const exportBusy = ref(false);
+let cloudSaveTimer: number | undefined;
+let workspaceReady = false;
 
 const categoryLabels: Record<string, string> = {
   layout: "布局",
@@ -152,9 +193,10 @@ function findNodePath(nodeId: string): ComponentNode[] {
 }
 
 const selectedPath = computed(() => findNodePath(selectedId.value));
-const selectedManifest = computed(() =>
-  componentById.get(selectedNode.value.componentId),
-);
+const selectedManifest = computed(() => {
+  componentCatalogRevision.value;
+  return componentById.get(selectedNode.value.componentId);
+});
 const selectedComponent = computed(() =>
   getComponentDefinition(selectedNode.value),
 );
@@ -171,6 +213,7 @@ const bindingCount = computed(
 const schemaText = computed(() => JSON.stringify(page.value, null, 2));
 
 const filteredComponents = computed(() => {
+  componentCatalogRevision.value;
   const query = catalogQuery.value.trim().toLocaleLowerCase();
   if (!query) {
     return componentManifests;
@@ -202,6 +245,16 @@ const filteredPresets = computed(() => {
       .toLocaleLowerCase()
       .includes(query),
   );
+});
+
+const assetCount = computed(() => {
+  if (assetMode.value === "components") {
+    return filteredComponents.value.length;
+  }
+  if (assetMode.value === "presets") {
+    return filteredPresets.value.length;
+  }
+  return designTokens.value.length;
 });
 
 const catalogGroups = computed(() => {
@@ -394,6 +447,63 @@ function restoreAndClose(snapshotId: string): void {
   snapshotOpen.value = false;
 }
 
+async function toggleSnapshots(): Promise<void> {
+  snapshotOpen.value = !snapshotOpen.value;
+  if (snapshotOpen.value) {
+    await loadServerVersions();
+  }
+}
+
+async function loadServerVersions(): Promise<void> {
+  serverVersionsLoading.value = true;
+  try {
+    serverVersions.value = (
+      await getPageVersions(page.value.id)
+    ).items;
+  } catch {
+    serverVersions.value = [];
+  } finally {
+    serverVersionsLoading.value = false;
+  }
+}
+
+async function restoreServerVersion(version: PageVersionItem): Promise<void> {
+  try {
+    await rollbackPageVersion(page.value.id, version.id);
+    const workspace = await getWorkspace(page.value.id);
+    applyExternalPage(
+      workspace.page,
+      `恢复云端版本 v${version.version}`,
+      workspace.page.root.children[0]?.id,
+    );
+    snapshotOpen.value = false;
+    await loadServerVersions();
+  } catch (error) {
+    window.alert(
+      error instanceof Error ? error.message : "恢复云端版本失败。",
+    );
+  }
+}
+
+async function downloadProject(): Promise<void> {
+  exportBusy.value = true;
+  try {
+    const { blob, filename } = await exportProject(page.value);
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  } catch (error) {
+    window.alert(
+      error instanceof Error ? error.message : "导出 Vue 工程失败。",
+    );
+  } finally {
+    exportBusy.value = false;
+  }
+}
+
 function openCreatePreset(): void {
   if (selectedNode.value.id === page.value.root.id) {
     return;
@@ -415,9 +525,50 @@ function openEditPreset(preset: ComponentPreset): void {
   };
 }
 
+async function syncPresetCatalog(): Promise<void> {
+  try {
+    await syncPresetAssets(
+      customComponentPresets.value,
+      hiddenBuiltinPresetIds.value,
+    );
+  } catch {
+    // Local assets remain usable while the backend is offline.
+  }
+}
+
+async function syncTokenCatalog(): Promise<void> {
+  try {
+    await syncDesignTokens(designTokens.value);
+  } catch {
+    // Local tokens remain usable while the backend is offline.
+  }
+}
+
+function addDesignToken(token: DesignTokenAsset): void {
+  upsertDesignToken(token);
+  void syncTokenCatalog();
+}
+
+function updateDesignToken(token: DesignTokenAsset): void {
+  upsertDesignToken(token);
+  void syncTokenCatalog();
+}
+
+function deleteDesignToken(tokenId: string): void {
+  const token = designTokens.value.find((item) => item.id === tokenId);
+  if (
+    token &&
+    window.confirm(`删除 Token“${token.label}”？已引用它的样式需要手动调整。`)
+  ) {
+    removeDesignToken(tokenId);
+    void syncTokenCatalog();
+  }
+}
+
 function savePreset(preset: ComponentPreset): void {
   upsertComponentPreset(preset);
   presetModal.value = null;
+  void syncPresetCatalog();
 }
 
 function deletePreset(preset: ComponentPreset): void {
@@ -427,7 +578,62 @@ function deletePreset(preset: ComponentPreset): void {
   if (confirmed) {
     detachPreset(preset.id);
     removeComponentPreset(preset.id);
+    void syncPresetCatalog();
   }
+}
+
+function scheduleCloudSave(): void {
+  if (!workspaceReady) {
+    return;
+  }
+  if (cloudSaveTimer !== undefined) {
+    window.clearTimeout(cloudSaveTimer);
+  }
+  cloudSaveTimer = window.setTimeout(() => {
+    cloudSaveTimer = undefined;
+    void savePageToServer(page.value, "自动保存").catch(() => {
+      // Browser storage remains available as the offline fallback.
+    });
+  }, 600);
+}
+
+async function bootstrapWorkspace(): Promise<void> {
+  try {
+    const workspace = await getWorkspace(page.value.id);
+    if (!hasStoredPresetAssets()) {
+      hydrateComponentPresetAssets(
+        workspace.customPresets,
+        workspace.hiddenPresetIds,
+      );
+    }
+    if (!hasStoredDesignTokens()) {
+      hydrateDesignTokens(workspace.designTokens);
+    }
+    if (!hasStoredPage()) {
+      applyExternalPage(
+        workspace.page,
+        "加载云端页面",
+        workspace.page.root.children[0]?.id,
+      );
+    } else {
+      await savePageToServer(page.value, "同步本地页面");
+    }
+    await Promise.all([syncPresetCatalog(), syncTokenCatalog()]);
+    for (const component of await listCustomComponents()) {
+      registerCustomComponentManifest(component.manifest);
+    }
+    workspaceReady = true;
+  } catch {
+    // The editor continues with browser-local persistence.
+  }
+}
+
+function handleComponentSaved(manifest: CustomComponentManifest): void {
+  registerCustomComponentManifest(manifest);
+}
+
+function handleComponentDeleted(componentId: string): void {
+  removeCustomComponentManifest(componentId);
 }
 
 function updateResizeHandle(): void {
@@ -529,23 +735,40 @@ async function runAgent(instruction: string): Promise<void> {
   agentNotice.value = "";
   agentResult.value = null;
   agentTrace.value = [];
+  agentRunId.value = null;
   try {
     agentResult.value = await generateAgentPatchStream(
       page.value,
       instruction,
       selectedNode.value.id,
       (event) => {
-        if (event.event === "trace") {
+        if (event.event === "run") {
+          agentRunId.value = event.data.runId;
+        } else if (event.event === "trace") {
           agentTrace.value = [...agentTrace.value, event.data];
         }
       },
     );
     agentTrace.value = agentResult.value.trace;
+    agentRunId.value = agentResult.value.runId ?? agentRunId.value;
   } catch (error) {
     agentError.value =
       error instanceof Error ? error.message : "Agent 请求失败。";
   } finally {
     agentBusy.value = false;
+  }
+}
+
+async function cancelRunningAgent(): Promise<void> {
+  if (!agentRunId.value) {
+    return;
+  }
+  try {
+    await cancelAgentRun(agentRunId.value);
+    agentNotice.value = "已发送取消请求，将在当前节点结束后停止。";
+  } catch (error) {
+    agentError.value =
+      error instanceof Error ? error.message : "取消 Agent 运行失败。";
   }
 }
 
@@ -653,12 +876,19 @@ onMounted(() => {
   window.addEventListener("resize", updateResizeHandle);
   window.addEventListener("scroll", updateResizeHandle, true);
   void nextTick(updateResizeHandle);
+  void bootstrapWorkspace();
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleGlobalKeydown);
   window.removeEventListener("pointerdown", handleGlobalPointerDown);
   window.removeEventListener("resize", updateResizeHandle);
   window.removeEventListener("scroll", updateResizeHandle, true);
+  if (cloudSaveTimer !== undefined) {
+    window.clearTimeout(cloudSaveTimer);
+    void savePageToServer(page.value, "关闭页面前保存").catch(() => {
+      // Best effort; the latest local state remains in browser storage.
+    });
+  }
 });
 
 watch(
@@ -668,10 +898,12 @@ watch(
   },
   { deep: true, flush: "post" },
 );
+
+watch(page, scheduleCloudSave, { deep: true });
 </script>
 
 <template>
-  <div class="studio">
+  <div class="studio" :style="designTokenCssVariables">
     <header class="command-bar">
       <div class="brand-lockup">
         <span class="brand-mark" aria-hidden="true"></span>
@@ -703,15 +935,17 @@ watch(
           <div>
             <span class="panel-kicker">组件资源</span>
               <h2>
-                {{ assetMode === "components" ? "拖入组件" : "复用预设" }}
+                {{
+                  assetMode === "components"
+                    ? "拖入组件"
+                    : assetMode === "presets"
+                      ? "复用预设"
+                      : "设计 Token"
+                }}
               </h2>
           </div>
             <span class="panel-count">
-              {{
-                assetMode === "components"
-                  ? filteredComponents.length
-                  : filteredPresets.length
-              }}
+              {{ assetCount }}
             </span>
         </div>
 
@@ -734,9 +968,18 @@ watch(
             >
               预设
             </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="assetMode === 'tokens'"
+              :class="{ active: assetMode === 'tokens' }"
+              @click="assetMode = 'tokens'"
+            >
+              Token
+            </button>
           </div>
 
-        <label class="search-field">
+        <label v-if="assetMode !== 'tokens'" class="search-field">
             <span class="sr-only">
               {{ assetMode === "components" ? "搜索组件" : "搜索预设" }}
             </span>
@@ -807,7 +1050,7 @@ watch(
             </p>
           </template>
 
-          <template v-else>
+          <template v-else-if="assetMode === 'presets'">
             <div class="preset-toolbar">
               <p>预设保存组件属性与样式，可直接拖入画布。</p>
               <button
@@ -861,6 +1104,13 @@ watch(
               没有匹配的预设。可以选择一个实例后从当前实例创建。
             </p>
           </template>
+
+          <DesignTokenPanel
+            v-else
+            @add="addDesignToken"
+            @update="updateDesignToken"
+            @remove="deleteDesignToken"
+          />
         </div>
 
         <div class="rail-footer">
@@ -869,7 +1119,9 @@ watch(
             {{
               assetMode === "components"
                 ? "拖到容器中部可嵌套；拖到边缘可调整顺序。"
-                : "预设会带着属性和样式创建新实例。"
+                : assetMode === "presets"
+                  ? "预设会带着属性和样式创建新实例。"
+                  : "Token 修改会同步影响引用它的样式实例。"
             }}
           </p>
         </div>
@@ -937,15 +1189,57 @@ watch(
               type="button"
               data-snapshot-toggle
               :aria-expanded="snapshotOpen"
-              @click="snapshotOpen = !snapshotOpen"
+              @click="toggleSnapshots"
             >
               版本 {{ snapshots.length }}
             </button>
 
+            <button
+              class="snapshot-toggle"
+              type="button"
+              :disabled="exportBusy"
+              @click="downloadProject"
+            >
+              {{ exportBusy ? "导出中" : "导出 Vue" }}
+            </button>
+
+            <button
+              class="snapshot-toggle"
+              type="button"
+              @click="componentStudioOpen = true"
+            >
+              组件工坊
+            </button>
+
             <div v-if="snapshotOpen" class="snapshot-popover">
               <div class="snapshot-popover__heading">
-                <strong>页面快照</strong>
-                <span>自动保留最近 12 个</span>
+                <strong>云端版本</strong>
+                <span>{{ serverVersions.length }} 个</span>
+              </div>
+              <p v-if="serverVersionsLoading" class="snapshot-empty">
+                正在加载版本历史…
+              </p>
+              <button
+                v-for="version in serverVersions.slice(0, 8)"
+                :key="version.id"
+                type="button"
+                class="snapshot-item"
+                @click="restoreServerVersion(version)"
+              >
+                <span>v{{ version.version }} · {{ version.label }}</span>
+                <time :datetime="version.createdAt">
+                  {{ formatSnapshotTime(version.createdAt) }}
+                </time>
+              </button>
+              <p
+                v-if="!serverVersionsLoading && serverVersions.length === 0"
+                class="snapshot-empty"
+              >
+                后端暂无可恢复版本。
+              </p>
+              <div class="snapshot-popover__heading">
+                <strong>本地快照</strong>
+                <span>最近 12 个</span>
               </div>
               <button
                 v-for="snapshot in snapshots"
@@ -1031,7 +1325,7 @@ watch(
           <span><strong>{{ eventCount }}</strong> 个动作</span>
           <span><strong>{{ bindingCount }}</strong> 个数据绑定</span>
           <span><strong>{{ page.target }}</strong> 输出目标</span>
-          <span>自动保存到浏览器</span>
+          <span>自动保存（浏览器 + 后端）</span>
         </footer>
 
         <AgentStudio
@@ -1042,8 +1336,10 @@ watch(
           :error="agentError"
           :notice="agentNotice"
           :selected-label="selectedAgentLabel"
+          :can-cancel="Boolean(agentRunId)"
           @toggle="toggleAgent"
           @run="runAgent"
+          @cancel="cancelRunningAgent"
           @confirm="confirmAgentPatch"
           @discard="discardAgentPatch"
         />
@@ -1187,6 +1483,13 @@ watch(
       :component="presetModal.component"
       @close="presetModal = null"
       @save="savePreset"
+    />
+
+    <ComponentStudio
+      v-if="componentStudioOpen"
+      @close="componentStudioOpen = false"
+      @saved="handleComponentSaved"
+      @deleted="handleComponentDeleted"
     />
 
     <NodeContextMenu

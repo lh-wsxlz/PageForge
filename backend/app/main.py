@@ -1,35 +1,93 @@
 import json
+import os
 from collections.abc import Iterator
 from pathlib import Path
+from uuid import uuid4
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 
 from app.agent.chat_model import create_agent_model
 from app.agent.graph import AgentRunService
-from app.schemas.agent import AgentRequest, AgentRunResult
+from app.database import Database
+from app.memory_service import MemoryService
+from app.run_store import create_run_store
+from app.schemas.agent import (
+    AgentMemorySummary,
+    AgentRequest,
+    AgentRunCancelResult,
+    AgentRunEvent,
+    AgentRunEventList,
+    AgentRunRecord,
+    AgentRunResult,
+    AgentRunStatus,
+    AgentTraceStep,
+)
+from app.schemas.component import (
+    CodePatchRequest,
+    CodePatchResult,
+    ComponentDeleteResult,
+    ComponentGenerationRequest,
+    CustomComponentDetail,
+    CustomComponentManifest,
+    CustomComponentVersionView,
+)
 from app.schemas.page import PageDocument, ValidationResult
+from app.schemas.memory import (
+    MemoryCleanupResult,
+    MemoryCompressionResult,
+    MemoryCreateRequest,
+    MemoryView,
+)
 from app.schemas.patch import (
     PageRevision,
     PatchApplyRequest,
     PatchApplyResult,
 )
+from app.schemas.workspace import (
+    ComponentVersionItem,
+    DesignTokenAsset,
+    DesignTokenSyncRequest,
+    PageRollbackRequest,
+    PageSaveRequest,
+    PageSaveResult,
+    PageVersionList,
+    PresetAssetSnapshot,
+    PresetSyncRequest,
+    ProjectExportRequest,
+    DEFAULT_PROJECT_ID,
+    WorkspaceResponse,
+)
 from app.services.component_registry import (
     load_component_document,
     load_component_manifests,
-    load_component_presets,
     load_example_page,
-    search_component_presets,
+)
+from app.services.code_sandbox import CodeSandboxService
+from app.services.live_assets import (
+    configure_asset_repository,
+    get_runtime_preset,
+    search_runtime_presets,
 )
 from app.services.page_validator import PageValidator
 from app.services.page_patch import PagePatchApplier
 from app.services.page_revision import page_revision
+from app.services.export_service import ProjectExportService
+from app.workspace_repository import WorkspaceRepository
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+
+def _database_url() -> str:
+    configured = os.getenv("DATABASE_URL", "").strip()
+    if configured:
+        return configured
+    local_path = (PROJECT_ROOT / "data" / "pageforge.db").as_posix()
+    return f"sqlite:///{local_path}"
 
 app = FastAPI(
     title="PageForge Agent API",
@@ -48,7 +106,40 @@ app.add_middleware(
 validator = PageValidator()
 patch_applier = PagePatchApplier()
 agent_model = create_agent_model()
-agent_service = AgentRunService(agent_model)
+database = Database(_database_url())
+workspace_repository = WorkspaceRepository(database)
+workspace_repository.ensure_default_workspace(load_example_page())
+configure_asset_repository(workspace_repository)
+memory_service = MemoryService(database)
+agent_service = AgentRunService(
+    agent_model,
+    memory_provider=lambda instruction: [
+        AgentMemorySummary(
+            id=item.id,
+            kind=item.kind,
+            content=item.content,
+        )
+        for item in memory_service.search(
+            DEFAULT_PROJECT_ID,
+            instruction,
+        )
+    ],
+)
+run_state_store = create_run_store()
+export_service = ProjectExportService()
+code_sandbox_service = CodeSandboxService()
+
+PREVIEW_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'none'; "
+    "font-src 'self'; "
+    "frame-src 'none'; "
+    "object-src 'none'; "
+    "base-uri 'none'"
+)
 
 
 @app.get("/api/health")
@@ -58,28 +149,428 @@ def health() -> dict[str, str]:
 
 @app.get("/api/components")
 def components() -> dict:
-    return load_component_document()
+    document = load_component_document()
+    custom_components = [
+        dict(item.manifest)
+        for item in workspace_repository.latest_components()
+    ]
+    return {
+        **document,
+        "components": [
+            *document["components"],
+            *custom_components,
+        ],
+        "presets": search_runtime_presets(""),
+    }
 
 
 @app.get("/api/components/{component_id}")
 def component(component_id: str) -> dict:
-    manifest = load_component_manifests().get(component_id)
+    manifest = {
+        **load_component_manifests(),
+        **{
+            item.component_id: dict(item.manifest)
+            for item in workspace_repository.latest_components()
+        },
+    }.get(component_id)
     if manifest is None:
         raise HTTPException(status_code=404, detail="Component not found.")
     return manifest
 
 
+@app.get("/api/workspace", response_model=WorkspaceResponse)
+def workspace(
+    page_id: str = Query("page_welcome", alias="pageId"),
+) -> WorkspaceResponse:
+    try:
+        page, presets, tokens = workspace_repository.workspace(page_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="Page not found.") from error
+    return WorkspaceResponse(
+        project_id=page.project_id,
+        page=PageDocument.model_validate(page.document),
+        page_version=page.version,
+        page_revision=page.revision,
+        custom_presets=presets.custom_presets,
+        hidden_preset_ids=presets.hidden_preset_ids,
+        design_tokens=tokens,
+    )
+
+
+@app.post("/api/pages/save", response_model=PageSaveResult)
+def save_page(request: PageSaveRequest) -> PageSaveResult:
+    return workspace_repository.save_page(
+        request.page,
+        label=request.label,
+        create_version=request.create_version,
+    )
+
+
+@app.get("/api/pages/{page_id}/versions", response_model=PageVersionList)
+def page_versions(page_id: str) -> PageVersionList:
+    return PageVersionList(
+        page_id=page_id,
+        items=workspace_repository.list_versions(page_id),
+    )
+
+
+@app.post("/api/pages/{page_id}/rollback", response_model=PageSaveResult)
+def rollback_page(
+    page_id: str,
+    request: PageRollbackRequest,
+) -> PageSaveResult:
+    result = workspace_repository.rollback_page(
+        page_id,
+        request.version_id,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Page version not found.")
+    return result[1]
+
+
+@app.get("/api/assets/presets", response_model=PresetAssetSnapshot)
+def asset_presets() -> PresetAssetSnapshot:
+    _, presets, _ = workspace_repository.workspace("page_welcome")
+    return presets
+
+
+@app.post("/api/assets/presets/sync", response_model=PresetAssetSnapshot)
+def sync_asset_presets(
+    request: PresetSyncRequest,
+) -> PresetAssetSnapshot:
+    return workspace_repository.sync_presets(request)
+
+
+@app.post("/api/assets/tokens/sync", response_model=list[DesignTokenAsset])
+def sync_design_tokens(
+    request: DesignTokenSyncRequest,
+) -> list[DesignTokenAsset]:
+    return workspace_repository.sync_tokens(request.tokens)
+
+
+@app.get("/api/component-versions", response_model=list[ComponentVersionItem])
+def component_versions() -> list[ComponentVersionItem]:
+    return workspace_repository.list_component_versions()
+
+
+@app.get(
+    "/api/custom-components",
+    response_model=list[CustomComponentVersionView],
+)
+def custom_components() -> list[CustomComponentVersionView]:
+    return [
+        _component_view(item)
+        for item in workspace_repository.latest_components()
+    ]
+
+
+@app.get(
+    "/api/custom-components/{component_id}/versions",
+    response_model=list[CustomComponentVersionView],
+)
+def custom_component_versions(
+    component_id: str,
+) -> list[CustomComponentVersionView]:
+    return [
+        _component_view(item)
+        for item in workspace_repository.list_component_versions_for(
+            component_id
+        )
+    ]
+
+
+@app.get(
+    "/api/custom-components/{component_id}/versions/{version}",
+    response_model=CustomComponentDetail,
+)
+def custom_component_version(
+    component_id: str,
+    version: str,
+) -> CustomComponentDetail:
+    item = next(
+        (
+            record
+            for record in workspace_repository.list_component_versions_for(
+                component_id
+            )
+            if record.version == version
+        ),
+        None,
+    )
+    if item is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Component version not found.",
+        )
+    return CustomComponentDetail(
+        component_id=item.component_id,
+        version=item.version,
+        manifest=CustomComponentManifest.model_validate(item.manifest),
+        compiled=item.compiled,
+        created_at=item.created_at,
+        files=workspace_repository.component_files(
+            component_id,
+            version,
+        ),
+    )
+
+
+@app.post(
+    "/api/custom-components/validate",
+    response_model=CodePatchResult,
+)
+def validate_component_patch(request: CodePatchRequest) -> CodePatchResult:
+    validation = code_sandbox_service.validate(
+        request.manifest,
+        request.files,
+    )
+    return CodePatchResult(saved=False, validation=validation)
+
+
+@app.post(
+    "/api/custom-components/versions",
+    response_model=CodePatchResult,
+)
+def save_component_patch(request: CodePatchRequest) -> CodePatchResult:
+    existing = workspace_repository.list_component_versions_for(
+        request.manifest.id
+    )
+    if existing:
+        latest = existing[0]
+        if request.base_version != latest.version:
+            raise HTTPException(
+                status_code=409,
+                detail=f"组件版本冲突，当前最新版本为 {latest.version}。",
+            )
+        if request.manifest.version == latest.version:
+            raise HTTPException(
+                status_code=409,
+                detail="更新组件时必须递增 version。",
+            )
+    elif request.base_version is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="新组件不能指定 baseVersion。",
+        )
+
+    validation = code_sandbox_service.validate(
+        request.manifest,
+        request.files,
+    )
+    if not validation.valid:
+        return CodePatchResult(saved=False, validation=validation)
+
+    entry = next(
+        file
+        for file in request.files
+        if file.path == request.manifest.entry_file
+    )
+    saved = workspace_repository.save_component_version(
+        component_id=request.manifest.id,
+        version=request.manifest.version,
+        manifest=request.manifest.model_dump(
+            mode="json",
+            by_alias=True,
+            exclude_none=True,
+        ),
+        source_code=entry.content,
+        compiled=validation.compiled,
+        files=[
+            {"path": file.path, "content": file.content}
+            for file in request.files
+        ],
+    )
+    return CodePatchResult(
+        saved=True,
+        validation=validation,
+        component=CustomComponentVersionView(
+            component_id=saved.component_id,
+            version=saved.version,
+            manifest=request.manifest,
+            compiled=saved.compiled,
+            created_at=saved.created_at,
+            preview_id=validation.preview_id,
+        ),
+    )
+
+
+@app.post(
+    "/api/agent/component/generate",
+    response_model=CodePatchRequest,
+)
+def generate_component_patch(
+    request: ComponentGenerationRequest,
+) -> CodePatchRequest:
+    generate = getattr(agent_model, "generate_component", None)
+    if generate is None:
+        raise HTTPException(
+            status_code=400,
+            detail="当前模型不支持组件生成。",
+        )
+    existing: CodePatchRequest | None = None
+    if request.component_id:
+        versions = workspace_repository.list_component_versions_for(
+            request.component_id
+        )
+        selected = next(
+            (
+                item
+                for item in versions
+                if request.base_version is None
+                or item.version == request.base_version
+            ),
+            None,
+        )
+        if selected is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Component version not found.",
+            )
+        existing = CodePatchRequest(
+            base_version=selected.version,
+            summary="现有组件",
+            manifest=CustomComponentManifest.model_validate(
+                selected.manifest
+            ),
+            files=workspace_repository.component_files(
+                selected.component_id,
+                selected.version,
+            ),
+        )
+    return generate(request.instruction, existing)
+
+
+@app.delete(
+    "/api/custom-components/{component_id}",
+    response_model=ComponentDeleteResult,
+)
+def delete_custom_component(component_id: str) -> ComponentDeleteResult:
+    return ComponentDeleteResult(
+        component_id=component_id,
+        deleted=workspace_repository.delete_component(component_id),
+    )
+
+
+@app.get("/api/custom-components/previews/{preview_id}")
+def redirect_component_preview(preview_id: str) -> RedirectResponse:
+    return RedirectResponse(
+        url=f"/api/custom-components/previews/{preview_id}/",
+        status_code=307,
+    )
+
+
+@app.get("/api/custom-components/previews/{preview_id}/")
+def component_preview(preview_id: str) -> FileResponse:
+    index = code_sandbox_service.preview_index(preview_id)
+    if index is None:
+        raise HTTPException(status_code=404, detail="Preview not found.")
+    return FileResponse(
+        index,
+        media_type="text/html",
+        headers=_preview_headers(),
+    )
+
+
+@app.get("/api/custom-components/previews/{preview_id}/{asset_path:path}")
+def component_preview_asset(
+    preview_id: str,
+    asset_path: str,
+) -> FileResponse:
+    asset = code_sandbox_service.preview_asset(preview_id, asset_path)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Preview asset not found.")
+    return FileResponse(asset, headers=_preview_headers())
+
+
+@app.post("/api/export")
+def export_project(request: ProjectExportRequest) -> StreamingResponse:
+    _, _, tokens = workspace_repository.workspace("page_welcome")
+    custom_components = []
+    for item in workspace_repository.latest_components():
+        custom_components.append(
+            (
+                CustomComponentManifest.model_validate(item.manifest),
+                workspace_repository.component_files(
+                    item.component_id,
+                    item.version,
+                ),
+            )
+        )
+    archive = export_service.build_zip(
+        request.page,
+        tokens,
+        custom_components,
+    )
+    filename = export_service.filename(request.page)
+    return StreamingResponse(
+        iter([archive]),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
+    )
+
+
 @app.get("/api/component-presets")
 def component_presets(q: str = "") -> list[dict]:
-    return search_component_presets(q)
+    return search_runtime_presets(q)
 
 
 @app.get("/api/component-presets/{preset_id}")
 def component_preset(preset_id: str) -> dict:
-    preset = load_component_presets().get(preset_id)
+    preset = get_runtime_preset(preset_id)
     if preset is None:
         raise HTTPException(status_code=404, detail="Component preset not found.")
     return preset
+
+
+@app.get("/api/memory", response_model=list[MemoryView])
+def memory_items(
+    q: str = "",
+    project_id: str = Query(DEFAULT_PROJECT_ID, alias="projectId"),
+) -> list[MemoryView]:
+    if q.strip():
+        return memory_service.search(project_id, q)
+    return memory_service.list(project_id)
+
+
+@app.post("/api/memory", response_model=MemoryView)
+def remember_item(request: MemoryCreateRequest) -> MemoryView:
+    return memory_service.remember(
+        project_id=request.project_id,
+        kind=request.kind,
+        content=request.content,
+        importance=request.importance,
+        ttl_days=request.ttl_days,
+    )
+
+
+@app.delete("/api/memory/{memory_id}")
+def delete_memory_item(memory_id: int) -> dict[str, bool]:
+    return {"deleted": memory_service.delete(memory_id)}
+
+
+@app.post(
+    "/api/memory/compress",
+    response_model=MemoryCompressionResult,
+)
+def compress_memory(
+    project_id: str = Query(DEFAULT_PROJECT_ID, alias="projectId"),
+    max_items: int = Query(20, alias="maxItems", ge=4, le=100),
+) -> MemoryCompressionResult:
+    return memory_service.compress_task_summaries(
+        project_id,
+        max_items=max_items,
+    )
+
+
+@app.post("/api/memory/cleanup", response_model=MemoryCleanupResult)
+def cleanup_memory(
+    project_id: str = Query(DEFAULT_PROJECT_ID, alias="projectId"),
+) -> MemoryCleanupResult:
+    return MemoryCleanupResult(
+        deleted=memory_service.cleanup_expired(project_id)
+    )
 
 
 @app.get("/api/examples/welcome")
@@ -99,12 +590,33 @@ def revision_for_page(page: PageDocument) -> PageRevision:
 
 @app.post("/api/page-patches/apply", response_model=PatchApplyResult)
 def apply_page_patch(request: PatchApplyRequest) -> PatchApplyResult:
-    return patch_applier.apply(request.page, request.patch)
+    result = patch_applier.apply(request.page, request.patch)
+    if result.applied and result.page is not None:
+        workspace_repository.save_page(
+            result.page,
+            label=f"Agent 应用：{request.patch.summary}",
+        )
+    return result
 
 
 @app.post("/api/agent/generate", response_model=AgentRunResult)
-def generate_agent_patch(request: AgentRequest) -> AgentRunResult:
-    return agent_service.run(request)
+def generate_agent_patch(
+    request: AgentRequest,
+    idempotency_key: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+    ),
+) -> AgentRunResult:
+    run_id, existing = _prepare_agent_run(request, idempotency_key)
+    if existing is not None:
+        return existing
+    try:
+        result = agent_service.run(request)
+    except Exception as error:
+        result = _failed_run_result(request, run_id, str(error))
+    final = _with_run_id(result, run_id)
+    _persist_agent_result(run_id, request, final)
+    return final
 
 
 def _sse(event: str, data: object) -> str:
@@ -120,13 +632,329 @@ def _sse(event: str, data: object) -> str:
 
 
 @app.post("/api/agent/generate/stream")
-def stream_agent_patch(request: AgentRequest) -> StreamingResponse:
+def stream_agent_patch(
+    request: AgentRequest,
+    idempotency_key: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+    ),
+) -> StreamingResponse:
+    run_id, existing = _prepare_agent_run(request, idempotency_key)
+    if existing is not None:
+        return _replay_stream(run_id, existing)
+
     def events() -> Iterator[str]:
+        trace: list[AgentTraceStep] = []
         try:
+            run_payload = {"runId": run_id}
+            run_state_store.append_event(run_id, "run", run_payload)
+            yield _sse("run", run_payload)
             for event, data in agent_service.stream(request):
-                yield _sse(event, data)
+                if run_state_store.is_cancelled(run_id):
+                    cancelled = _failed_run_result(
+                        request,
+                        run_id,
+                        "运行已取消。",
+                        trace,
+                    )
+                    payload = _serialize_result(cancelled)
+                    run_state_store.append_event(
+                        run_id,
+                        "result",
+                        payload,
+                    )
+                    _persist_agent_result(
+                        run_id,
+                        request,
+                        cancelled,
+                        status="cancelled",
+                    )
+                    yield _sse("result", payload)
+                    return
+
+                if event == "trace" and isinstance(data, AgentTraceStep):
+                    trace.append(data)
+                    payload = _serialize_model(data)
+                elif event == "result" and isinstance(
+                    data,
+                    AgentRunResult,
+                ):
+                    final = _with_run_id(data, run_id)
+                    payload = _serialize_result(final)
+                    run_state_store.append_event(
+                        run_id,
+                        "result",
+                        payload,
+                    )
+                    _persist_agent_result(run_id, request, final)
+                    yield _sse("result", payload)
+                    return
+                else:
+                    payload = _serialize_model(data)
+
+                run_state_store.append_event(run_id, event, payload)
+                yield _sse(event, payload)
         except Exception as error:
-            yield _sse("error", {"message": str(error)})
+            failed = _failed_run_result(
+                request,
+                run_id,
+                str(error),
+                trace,
+            )
+            payload = _serialize_result(failed)
+            run_state_store.append_event(run_id, "result", payload)
+            _persist_agent_result(run_id, request, failed)
+            yield _sse("result", payload)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/agent/runs", response_model=list[AgentRunRecord])
+def agent_runs(limit: int = Query(30, ge=1, le=100)) -> list[AgentRunRecord]:
+    return [
+        AgentRunRecord.model_validate(item)
+        for item in workspace_repository.list_runs(limit)
+    ]
+
+
+@app.get("/api/agent/runs/{run_id}", response_model=AgentRunRecord)
+def agent_run(run_id: str) -> AgentRunRecord:
+    record = workspace_repository.get_run(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    public_record = {
+        key: value
+        for key, value in record.items()
+        if key != "request"
+    }
+    return AgentRunRecord.model_validate(public_record)
+
+
+@app.get(
+    "/api/agent/runs/{run_id}/events",
+    response_model=AgentRunEventList,
+)
+def agent_run_events(run_id: str) -> AgentRunEventList:
+    if workspace_repository.get_run(run_id) is None:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    return AgentRunEventList(
+        run_id=run_id,
+        events=[
+            AgentRunEvent.model_validate(item)
+            for item in run_state_store.get_events(run_id)
+        ],
+    )
+
+
+@app.post(
+    "/api/agent/runs/{run_id}/cancel",
+    response_model=AgentRunCancelResult,
+)
+def cancel_agent_run(run_id: str) -> AgentRunCancelResult:
+    record = workspace_repository.get_run(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    if record["status"] in {
+        AgentRunStatus.AWAITING_CONFIRMATION.value,
+        AgentRunStatus.FAILED.value,
+        "cancelled",
+    }:
+        return AgentRunCancelResult(run_id=run_id, status=record["status"])
+
+    run_state_store.request_cancel(run_id)
+    workspace_repository.save_run(
+        run_id=run_id,
+        page_id=record["page_id"],
+        instruction=record["instruction"],
+        status="cancel_requested",
+        request=record["request"],
+        result=record["result"],
+        error=record["error"],
+    )
+    return AgentRunCancelResult(run_id=run_id, status="cancel_requested")
+
+
+@app.post(
+    "/api/agent/runs/{run_id}/resume",
+    response_model=AgentRunResult,
+)
+def resume_agent_run(run_id: str) -> AgentRunResult:
+    record = workspace_repository.get_run(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    if record["result"] and record["status"] in {
+        AgentRunStatus.AWAITING_CONFIRMATION.value,
+        AgentRunStatus.FAILED.value,
+    }:
+        return AgentRunResult.model_validate(record["result"])
+
+    request = AgentRequest.model_validate(record["request"])
+    run_state_store.clear_cancel(run_id)
+    run_state_store.clear_events(run_id)
+    run_state_store.set_state(run_id, "running")
+    workspace_repository.save_run(
+        run_id=run_id,
+        page_id=record["page_id"],
+        instruction=record["instruction"],
+        status="running",
+        request=record["request"],
+        result=None,
+        error=None,
+    )
+    try:
+        result = agent_service.run(request)
+    except Exception as error:
+        result = _failed_run_result(request, run_id, str(error))
+    final = _with_run_id(result, run_id)
+    _persist_agent_result(run_id, request, final)
+    return final
+
+
+def _prepare_agent_run(
+    request: AgentRequest,
+    idempotency_key: str | None,
+) -> tuple[str, AgentRunResult | None]:
+    normalized_key = (idempotency_key or "").strip() or None
+    if normalized_key:
+        existing_id = run_state_store.get_idempotency(normalized_key)
+        if existing_id:
+            record = workspace_repository.get_run(existing_id)
+            if record and record["result"]:
+                return existing_id, AgentRunResult.model_validate(
+                    record["result"]
+                )
+            raise HTTPException(
+                status_code=409,
+                detail="该幂等请求仍在运行。",
+            )
+
+    run_id = f"run_{uuid4().hex}"
+    if normalized_key:
+        owner = run_state_store.set_idempotency(normalized_key, run_id)
+        if owner != run_id:
+            record = workspace_repository.get_run(owner)
+            if record and record["result"]:
+                return owner, AgentRunResult.model_validate(record["result"])
+            raise HTTPException(
+                status_code=409,
+                detail="该幂等请求仍在运行。",
+            )
+
+    request_payload = _serialize_model(request)
+    run_state_store.set_state(run_id, "running")
+    workspace_repository.save_run(
+        run_id=run_id,
+        page_id=request.page.id,
+        instruction=request.instruction,
+        status="running",
+        request=request_payload,
+    )
+    return run_id, None
+
+
+def _persist_agent_result(
+    run_id: str,
+    request: AgentRequest,
+    result: AgentRunResult,
+    status: str | None = None,
+) -> None:
+    payload = _serialize_result(result)
+    final_status = status or result.status.value
+    run_state_store.set_state(run_id, final_status, payload)
+    workspace_repository.save_run(
+        run_id=run_id,
+        page_id=request.page.id,
+        instruction=request.instruction,
+        status=final_status,
+        request=_serialize_model(request),
+        result=payload,
+        error=result.error,
+    )
+    memory_service.record_agent_result(
+        DEFAULT_PROJECT_ID,
+        request.instruction,
+        result,
+    )
+
+
+def _with_run_id(
+    result: AgentRunResult,
+    run_id: str,
+) -> AgentRunResult:
+    return result.model_copy(update={"run_id": run_id})
+
+
+def _failed_run_result(
+    request: AgentRequest,
+    run_id: str,
+    error: str,
+    trace: list[AgentTraceStep] | None = None,
+) -> AgentRunResult:
+    return AgentRunResult(
+        status=AgentRunStatus.FAILED,
+        base_revision=page_revision(request.page),
+        run_id=run_id,
+        trace=trace or [],
+        error=error,
+    )
+
+
+def _serialize_model(data: object) -> dict:
+    if hasattr(data, "model_dump"):
+        return data.model_dump(
+            mode="json",
+            by_alias=True,
+            exclude_none=True,
+        )
+    return dict(data) if isinstance(data, dict) else {"value": data}
+
+
+def _serialize_result(result: AgentRunResult) -> dict:
+    return result.model_dump(
+        mode="json",
+        by_alias=True,
+        exclude_none=True,
+    )
+
+
+def _component_view(
+    item: ComponentVersionItem,
+) -> CustomComponentVersionView:
+    return CustomComponentVersionView(
+        component_id=item.component_id,
+        version=item.version,
+        manifest=CustomComponentManifest.model_validate(item.manifest),
+        compiled=item.compiled,
+        created_at=item.created_at,
+    )
+
+
+def _preview_headers() -> dict[str, str]:
+    return {
+        "Content-Security-Policy": PREVIEW_CSP,
+        "Cache-Control": "no-store",
+    }
+
+
+def _replay_stream(
+    run_id: str,
+    result: AgentRunResult,
+) -> StreamingResponse:
+    def events() -> Iterator[str]:
+        stored = run_state_store.get_events(run_id)
+        has_result = False
+        for item in stored:
+            has_result = has_result or item["event"] == "result"
+            yield _sse(item["event"], item["data"])
+        if not has_result:
+            yield _sse("result", _serialize_result(result))
 
     return StreamingResponse(
         events(),

@@ -1,0 +1,163 @@
+[
+  {
+    "id": "stale-revision",
+    "description": "过期 Revision 必须阻止 Patch 应用",
+    "baseRevision": "stale",
+    "operations": [
+      {"op": "setPageName", "name": "不应应用"}
+    ],
+    "expectedCode": "stale_revision"
+  },
+  {
+    "id": "unsupported-prop",
+    "description": "组件不存在的属性必须被拒绝",
+    "baseRevision": "current",
+    "operations": [
+      {
+        "op": "updateNodeProps",
+        "nodeId": "search_button",
+        "props": {"unknownProp": true}
+      }
+    ],
+    "expectedCode": "unsupported_prop"
+  },
+  {
+    "id": "unknown-component",
+    "description": "未注册组件不能插入页面",
+    "baseRevision": "current",
+    "operations": [
+      {
+        "op": "insertNode",
+        "targetId": "page_root",
+        "position": "inside",
+        "tempId": "bad_component",
+        "node": {
+          "componentId": "custom.not-registered",
+          "componentVersion": "1.0.0",
+          "props": {}
+        }
+      }
+    ],
+    "expectedCode": "unknown_component"
+  },
+  {
+    "id": "children-not-allowed",
+    "description": "原子组件不能接受子节点",
+    "baseRevision": "current",
+    "operations": [
+      {
+        "op": "insertNode",
+        "targetId": "search_button",
+        "position": "inside",
+        "tempId": "nested_text",
+        "node": {
+          "componentId": "content.text",
+          "componentVersion": "1.0.0",
+          "props": {"text": "非法嵌套"}
+        }
+      }
+    ],
+    "expectedCode": "target_does_not_accept_children"
+  },
+  {
+    "id": "move-into-descendant",
+    "description": "节点不能移动到自己的后代中",
+    "baseRevision": "current",
+    "operations": [
+      {
+        "op": "moveNode",
+        "nodeId": "page_content",
+        "targetId": "search_card",
+        "position": "inside"
+      }
+    ],
+    "expectedCode": "move_into_descendant"
+  },
+  {
+    "id": "root-removal",
+    "description": "页面根节点不能删除",
+    "baseRevision": "current",
+    "operations": [
+      {"op": "removeNode", "nodeId": "page_root"}
+    ],
+    "expectedCode": "root_removal_not_allowed"
+  },
+  {
+    "id": "duplicate-temp-id",
+    "description": "同一次 Patch 不能重复使用临时 ID",
+    "baseRevision": "current",
+    "operations": [
+      {
+        "op": "insertNode",
+        "targetId": "page_root",
+        "position": "inside",
+        "tempId": "duplicate",
+        "node": {
+          "componentId": "content.text",
+          "componentVersion": "1.0.0",
+          "props": {"text": "一"}
+        }
+      },
+      {
+        "op": "insertNode",
+        "targetId": "page_root",
+        "position": "inside",
+        "tempId": "duplicate",
+        "node": {
+          "componentId": "content.text",
+          "componentVersion": "1.0.0",
+          "props": {"text": "二"}
+        }
+      }
+    ],
+    "expectedCode": "duplicate_temp_id"
+  },
+  {
+    "id": "missing-node",
+    "description": "更新不存在的节点必须失败",
+    "baseRevision": "current",
+    "operations": [
+      {
+        "op": "updateNodeProps",
+        "nodeId": "missing_node",
+        "props": {"text": "不存在"}
+      }
+    ],
+    "expectedCode": "node_not_found"
+  },
+  {
+    "id": "unsupported-binding-prop",
+    "description": "绑定目标属性必须存在于组件 Manifest",
+    "baseRevision": "current",
+    "operations": [
+      {
+        "op": "setBinding",
+        "nodeId": "search_button",
+        "prop": "missingProp",
+        "expression": "$state.query"
+      }
+    ],
+    "expectedCode": "unsupported_binding_prop"
+  },
+  {
+    "id": "unknown-preset",
+    "description": "页面节点不能引用不存在的预设",
+    "baseRevision": "current",
+    "operations": [
+      {
+        "op": "insertNode",
+        "targetId": "page_root",
+        "position": "inside",
+        "tempId": "bad_preset",
+        "node": {
+          "componentId": "action.button",
+          "componentVersion": "1.0.0",
+          "presetId": "preset.not-real",
+          "presetVersion": "1.0.0",
+          "props": {"text": "错误预设"}
+        }
+      }
+    ],
+    "expectedCode": "unknown_component_preset"
+  }
+]

@@ -10,13 +10,15 @@ from pydantic import ValidationError
 
 from app.agent.models import AgentModelError
 from app.schemas.agent import AgentContext, AgentPlan
+from app.schemas.component import CodePatchRequest
 from app.schemas.page import StructuredStyle
 from app.schemas.patch import PagePatch
-from app.services.component_registry import (
-    load_component_manifests,
-    load_component_presets,
-    search_component_manifests,
-    search_component_presets,
+from app.services.live_assets import (
+    get_runtime_preset,
+    runtime_components,
+    runtime_tokens,
+    search_runtime_components,
+    search_runtime_presets,
 )
 from app.services.page_patch import PagePatchApplier
 
@@ -46,6 +48,20 @@ STYLE_CATALOG_RULES = [
     "Animation presets: none, fade, slide, scale.",
     "Instance style overrides do not change the component definition or preset.",
 ]
+
+COMPONENT_SYSTEM_PROMPT = """You generate one controlled PageForge Vue component.
+
+Rules:
+- Return a CodePatch through submit_component_patch only.
+- The manifest id must start with "custom." and version must use major.minor.patch.
+- Only .vue, .ts, and .css files are allowed.
+- Imports may only use "vue" or relative files included in the same patch.
+- Never use fetch, XMLHttpRequest, WebSocket, storage, cookies, eval, dynamic
+  imports, Node APIs, shell commands, v-html, javascript URLs, or external URLs.
+- The component must be self-contained and use the manifest entryFile as its Vue entry.
+- When existingComponent is supplied, preserve its id, increment version, and set
+  baseVersion to the supplied version.
+"""
 
 
 def _tool(
@@ -266,6 +282,91 @@ class ChatModelAdapter:
             output_type=PagePatch,
         )
 
+    def generate_component(
+        self,
+        instruction: str,
+        existing: CodePatchRequest | None = None,
+    ) -> CodePatchRequest:
+        messages = [
+            {
+                "role": "system",
+                "content": COMPONENT_SYSTEM_PROMPT,
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "instruction": instruction,
+                        "existingComponent": (
+                            existing.model_dump(
+                                mode="json",
+                                by_alias=True,
+                                exclude_none=True,
+                            )
+                            if existing
+                            else None
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ]
+        tools = [
+            _submission_tool(
+                "submit_component_patch",
+                "Submit a complete custom Vue component code patch.",
+                CodePatchRequest.model_json_schema(by_alias=True),
+            )
+        ]
+        for _ in range(2):
+            message = self._message_from_response(
+                self._complete(
+                    {
+                        "model": self._model,
+                        "messages": messages,
+                        "tools": tools,
+                        "tool_choice": {
+                            "type": "function",
+                            "function": {
+                                "name": "submit_component_patch"
+                            },
+                        },
+                        "temperature": 0,
+                    }
+                )
+            )
+            calls = message.get("tool_calls") or []
+            if not calls:
+                messages.append(self._assistant_message(message))
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "必须调用 submit_component_patch 提交组件。",
+                    }
+                )
+                continue
+            name, arguments, call_id = self._parse_tool_call(calls[0])
+            if name != "submit_component_patch":
+                raise AgentModelError("模型调用了未知的组件提交工具。")
+            try:
+                return CodePatchRequest.model_validate(arguments)
+            except ValidationError as error:
+                messages.append(self._assistant_message(message))
+                messages.append(
+                    self._tool_message(
+                        call_id,
+                        name,
+                        {
+                            "ok": False,
+                            "details": error.errors(
+                                include_url=False,
+                                include_context=False,
+                            )[:8],
+                        },
+                    )
+                )
+        raise AgentModelError("模型没有提交符合契约的组件 CodePatch。")
+
     def _context_data(self, context: AgentContext) -> dict[str, Any]:
         data = context.model_dump(
             mode="json",
@@ -445,12 +546,12 @@ class ChatModelAdapter:
                 query = str(arguments.get("query", ""))
                 return {
                     "ok": True,
-                    "items": search_component_manifests(query),
+                    "items": search_runtime_components(query),
                 }
 
             if name == "get_component_manifest":
                 component_id = str(arguments.get("componentId", ""))
-                manifest = load_component_manifests().get(component_id)
+                manifest = runtime_components().get(component_id)
                 return (
                     {"ok": True, "item": manifest}
                     if manifest
@@ -463,7 +564,7 @@ class ChatModelAdapter:
             if name == "search_component_presets":
                 query = str(arguments.get("query", ""))
                 component_id = str(arguments.get("componentId", ""))
-                items = search_component_presets(query)
+                items = search_runtime_presets(query)
                 if component_id:
                     items = [
                         item
@@ -474,7 +575,7 @@ class ChatModelAdapter:
 
             if name == "get_component_preset":
                 preset_id = str(arguments.get("presetId", ""))
-                preset = load_component_presets().get(preset_id)
+                preset = get_runtime_preset(preset_id)
                 return (
                     {"ok": True, "item": preset}
                     if preset
@@ -491,6 +592,7 @@ class ChatModelAdapter:
                         by_alias=True
                     ),
                     "rules": STYLE_CATALOG_RULES,
+                    "designTokens": runtime_tokens(),
                 }
 
             if name == "validate_page_patch":
