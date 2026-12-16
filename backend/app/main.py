@@ -17,9 +17,12 @@ from app.run_store import create_run_store
 from app.schemas.agent import (
     AgentMemorySummary,
     AgentRequest,
+    AgentRunCheckpoint,
     AgentRunCancelResult,
+    AgentRunControlResult,
     AgentRunEvent,
     AgentRunEventList,
+    AgentRunInstructionRequest,
     AgentRunRecord,
     AgentRunResult,
     AgentRunStatus,
@@ -611,7 +614,13 @@ def generate_agent_patch(
     if existing is not None:
         return existing
     try:
-        result = agent_service.run(request)
+        result = agent_service.run(
+            request,
+            run_id=run_id,
+            checkpoint_hook=_checkpoint_hook(run_id),
+            control_provider=_control_provider(run_id),
+            interrupt_check=lambda: run_state_store.has_controls(run_id),
+        )
     except Exception as error:
         result = _failed_run_result(request, run_id, str(error))
     final = _with_run_id(result, run_id)
@@ -649,29 +658,14 @@ def stream_agent_patch(
             run_payload = {"runId": run_id}
             run_state_store.append_event(run_id, "run", run_payload)
             yield _sse("run", run_payload)
-            for event, data in agent_service.stream(request):
-                if run_state_store.is_cancelled(run_id):
-                    cancelled = _failed_run_result(
-                        request,
-                        run_id,
-                        "运行已取消。",
-                        trace,
-                    )
-                    payload = _serialize_result(cancelled)
-                    run_state_store.append_event(
-                        run_id,
-                        "result",
-                        payload,
-                    )
-                    _persist_agent_result(
-                        run_id,
-                        request,
-                        cancelled,
-                        status="cancelled",
-                    )
-                    yield _sse("result", payload)
-                    return
-
+            for event, data in agent_service.stream(
+                request,
+                run_id=run_id,
+                cancel_check=lambda: run_state_store.is_cancelled(run_id),
+                checkpoint_hook=_checkpoint_hook(run_id),
+                control_provider=_control_provider(run_id),
+                interrupt_check=lambda: run_state_store.has_controls(run_id),
+            ):
                 if event == "trace" and isinstance(data, AgentTraceStep):
                     trace.append(data)
                     payload = _serialize_model(data)
@@ -753,6 +747,89 @@ def agent_run_events(run_id: str) -> AgentRunEventList:
     )
 
 
+@app.get("/api/agent/runs/{run_id}/checkpoint")
+def agent_run_checkpoint(run_id: str) -> dict:
+    if workspace_repository.get_run(run_id) is None:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    checkpoint = run_state_store.get_checkpoint(run_id)
+    if checkpoint is None:
+        stored = workspace_repository.get_run_checkpoint(run_id)
+        checkpoint = stored["state"] if stored is not None else None
+    if checkpoint is None:
+        raise HTTPException(status_code=404, detail="Checkpoint not found.")
+    return checkpoint
+
+
+def _latest_agent_checkpoint(
+    run_id: str,
+) -> AgentRunCheckpoint | None:
+    checkpoint = run_state_store.get_checkpoint(run_id)
+    if checkpoint is None:
+        stored = workspace_repository.get_run_checkpoint(run_id)
+        checkpoint = stored["state"] if stored is not None else None
+    return (
+        AgentRunCheckpoint.model_validate(checkpoint)
+        if checkpoint is not None
+        else None
+    )
+
+
+@app.post(
+    "/api/agent/runs/{run_id}/instructions",
+    response_model=AgentRunControlResult,
+)
+def append_agent_instruction(
+    run_id: str,
+    request: AgentRunInstructionRequest,
+) -> AgentRunControlResult:
+    record = workspace_repository.get_run(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    if record["status"] != "running":
+        raise HTTPException(
+            status_code=409,
+            detail="只有运行中的 Agent 可以接收追加要求。",
+        )
+    run_state_store.append_control(
+        run_id,
+        "amend_instruction",
+        {"instruction": request.instruction.strip()},
+    )
+    return AgentRunControlResult(
+        run_id=run_id,
+        status="queued",
+        message="追加要求已进入控制收件箱，将在下一个安全点重新规划。",
+    )
+
+
+@app.post(
+    "/api/agent/runs/{run_id}/page-changed",
+    response_model=AgentRunControlResult,
+)
+def signal_agent_page_changed(
+    run_id: str,
+    revision: PageRevision,
+) -> AgentRunControlResult:
+    record = workspace_repository.get_run(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    if record["status"] != "running":
+        raise HTTPException(
+            status_code=409,
+            detail="Agent 已经不在运行。",
+        )
+    run_state_store.append_control(
+        run_id,
+        "page_changed",
+        {"revision": revision.revision},
+    )
+    return AgentRunControlResult(
+        run_id=run_id,
+        status="queued",
+        message="已通知 Agent 画布发生手动修改。",
+    )
+
+
 @app.post(
     "/api/agent/runs/{run_id}/cancel",
     response_model=AgentRunCancelResult,
@@ -764,7 +841,8 @@ def cancel_agent_run(run_id: str) -> AgentRunCancelResult:
     if record["status"] in {
         AgentRunStatus.AWAITING_CONFIRMATION.value,
         AgentRunStatus.FAILED.value,
-        "cancelled",
+        AgentRunStatus.CANCELLED.value,
+        "applied",
     }:
         return AgentRunCancelResult(run_id=run_id, status=record["status"])
 
@@ -792,6 +870,7 @@ def resume_agent_run(run_id: str) -> AgentRunResult:
     if record["result"] and record["status"] in {
         AgentRunStatus.AWAITING_CONFIRMATION.value,
         AgentRunStatus.FAILED.value,
+        "applied",
     }:
         return AgentRunResult.model_validate(record["result"])
 
@@ -809,12 +888,133 @@ def resume_agent_run(run_id: str) -> AgentRunResult:
         error=None,
     )
     try:
-        result = agent_service.run(request)
+        result = agent_service.run(
+            request,
+            run_id=run_id,
+            checkpoint_hook=_checkpoint_hook(run_id),
+            control_provider=_control_provider(run_id),
+            interrupt_check=lambda: run_state_store.has_controls(run_id),
+        )
     except Exception as error:
         result = _failed_run_result(request, run_id, str(error))
     final = _with_run_id(result, run_id)
     _persist_agent_result(run_id, request, final)
     return final
+
+
+@app.post(
+    "/api/agent/runs/{run_id}/apply",
+    response_model=PatchApplyResult,
+)
+def apply_agent_run(run_id: str) -> PatchApplyResult:
+    record = workspace_repository.get_run(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    if not record["result"]:
+        raise HTTPException(status_code=409, detail="Agent 运行尚未完成。")
+
+    result = AgentRunResult.model_validate(record["result"])
+    if result.status != AgentRunStatus.AWAITING_CONFIRMATION:
+        raise HTTPException(
+            status_code=409,
+            detail="只有等待确认的 Agent 修改可以应用。",
+        )
+    request = AgentRequest.model_validate(record["request"])
+    patches = result.patches or ([result.patch] if result.patch else [])
+    if not patches:
+        raise HTTPException(status_code=409, detail="没有可应用的 Patch。")
+
+    checkpoint = _latest_agent_checkpoint(run_id)
+    checkpoint_page = (
+        checkpoint.working_page
+        if checkpoint is not None
+        and checkpoint.run_id in {None, run_id}
+        and checkpoint.version == result.state_version
+        and checkpoint.base_revision == result.base_revision
+        else None
+    )
+    if (
+        checkpoint_page is not None
+        and result.candidate_revision is not None
+        and page_revision(checkpoint_page) == result.candidate_revision
+    ):
+        page = checkpoint_page.model_copy(deep=True)
+        id_mappings = dict(result.id_mappings)
+    elif len(patches) == 1:
+        page = request.page.model_copy(deep=True)
+        id_mappings = {}
+        applied = patch_applier.apply(page, patches[0])
+        if not applied.applied or applied.page is None:
+            return PatchApplyResult(
+                applied=False,
+                previous_revision=page_revision(page),
+                issues=[
+                    issue.model_copy(
+                        update={
+                            "path": (
+                                f"patches[0].{issue.path}"
+                                if issue.path
+                                else "patches[0]"
+                            )
+                        }
+                    )
+                    for issue in applied.issues
+                ],
+            )
+        page = applied.page
+        id_mappings = dict(applied.id_mappings)
+    else:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "该多阶段 Agent 运行缺少可验证的最终检查点，"
+                "无法安全重放，请重新生成修改。"
+            ),
+        )
+    if page.id != request.page.id:
+        raise HTTPException(
+            status_code=409,
+            detail="最终检查点不属于当前页面，已拒绝应用。",
+        )
+    final_validation = validator.validate(page)
+    if not final_validation.valid:
+        return PatchApplyResult(
+            applied=False,
+            previous_revision=page_revision(request.page),
+            issues=final_validation.issues,
+        )
+
+    expected_revision = result.base_revision
+    saved = workspace_repository.save_page_if_revision(
+        page,
+        expected_revision=expected_revision,
+        label=f"Agent 应用：{request.instruction[:100]}",
+    )
+    if saved is None:
+        raise HTTPException(
+            status_code=409,
+            detail="页面已被其他操作修改，请重新生成 Agent 修改。",
+        )
+
+    final_diff = patch_applier.diff(request.page, page)
+    workspace_repository.save_run(
+        run_id=run_id,
+        page_id=request.page.id,
+        instruction=record["instruction"],
+        status="applied",
+        request=record["request"],
+        result=record["result"],
+        error=None,
+    )
+    return PatchApplyResult(
+        applied=True,
+        previous_revision=expected_revision,
+        revision=saved.revision,
+        issues=[],
+        page=page,
+        diff=final_diff,
+        id_mappings=id_mappings,
+    )
 
 
 def _prepare_agent_run(
@@ -882,6 +1082,41 @@ def _persist_agent_result(
         request.instruction,
         result,
     )
+
+
+def _checkpoint_hook(run_id: str):
+    def save(checkpoint) -> None:
+        payload = _serialize_model(checkpoint)
+        run_state_store.save_checkpoint(run_id, payload)
+        workspace_repository.save_run_checkpoint(
+            run_id=run_id,
+            version=checkpoint.version,
+            status=checkpoint.status,
+            state=payload,
+        )
+
+    return save
+
+
+def _control_provider(run_id: str):
+    def consume() -> list[dict]:
+        controls = run_state_store.consume_controls(run_id)
+        for item in controls:
+            if item.get("kind") != "page_changed":
+                continue
+            payload = dict(item.get("payload") or {})
+            record = workspace_repository.get_run(run_id)
+            if record and record["page_id"]:
+                page = workspace_repository.get_page(record["page_id"])
+                if page is not None:
+                    payload.setdefault(
+                        "revision",
+                        page_revision(page),
+                    )
+            item["payload"] = payload
+        return controls
+
+    return consume
 
 
 def _with_run_id(

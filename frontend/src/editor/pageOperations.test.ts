@@ -8,6 +8,8 @@ import {
   findNode,
   insertNode,
   moveNode,
+  pruneDanglingBehaviors,
+  removeNode,
 } from "./pageOperations";
 
 function node(
@@ -95,6 +97,68 @@ describe("page operations", () => {
     expect(clone.id).toBe("content.card_1");
     expect(clone.children[0].id).toBe("content.text_2");
     expect(clone.children).not.toBe(source.children);
+  });
+
+  it("removes behavior references for the deleted node and its children", () => {
+    const root = node("page", "Page", [
+      node("card", "content.card", [
+        node("card_title", "content.text"),
+      ]),
+      node("kept", "content.text"),
+    ]);
+    const behaviors = {
+      bindings: {
+        "card.style": "$state.card",
+        "card_title.text": "$state.title",
+        "kept.text": "$state.kept",
+      },
+      events: {
+        "card.click": [],
+        "card_title.dblclick": [],
+        "kept.click": [],
+      },
+    };
+
+    expect(removeNode(root, "card", behaviors)).toBe(true);
+
+    expect(findNode(root, "card")).toBeNull();
+    expect(behaviors.bindings).toEqual({
+      "kept.text": "$state.kept",
+    });
+    expect(behaviors.events).toEqual({
+      "kept.click": [],
+    });
+  });
+
+  it("prunes historical dangling and malformed behavior references", () => {
+    const page = {
+      schemaVersion: 2 as const,
+      id: "page_repair",
+      name: "修复页面",
+      target: "vue3" as const,
+      state: {},
+      root: node("page", "Page", [node("kept", "content.text")]),
+      behaviors: {
+        bindings: {
+          "kept.text": "$state.kept",
+          "removed.value": "$state.removed",
+          malformed: "$state.invalid",
+        },
+        events: {
+          "kept.click": [],
+          "removed.click": [],
+          malformed: [],
+        },
+      },
+    };
+
+    expect(pruneDanglingBehaviors(page)).toBe(4);
+    expect(page.behaviors.bindings).toEqual({
+      "kept.text": "$state.kept",
+    });
+    expect(page.behaviors.events).toEqual({
+      "kept.click": [],
+    });
   });
 });
 

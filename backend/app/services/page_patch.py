@@ -138,6 +138,13 @@ class PagePatchApplier:
             id_mappings=id_mappings,
         )
 
+    def diff(
+        self,
+        before: PageDocument,
+        after: PageDocument,
+    ) -> PatchDiff:
+        return self._diff(before, after)
+
     def _apply_operation(
         self,
         page: PageDocument,
@@ -164,6 +171,7 @@ class PagePatchApplier:
             if location is None or location[1] is None:
                 self._error("node_not_found", f"{path}.nodeId")
             assert location is not None and location[1] is not None
+            self._remove_node_behaviors(page, location[0])
             del location[1].children[location[2]]
         elif isinstance(operation, MoveNodeOperation):
             self._move_node(page, operation, aliases, path, manifests)
@@ -215,6 +223,19 @@ class PagePatchApplier:
             page.name = operation.name
         else:
             self._error("unsupported_operation", path)
+
+    @staticmethod
+    def _remove_node_behaviors(
+        page: PageDocument,
+        node: ComponentNode,
+    ) -> None:
+        removed_ids = {item[0].id for item in _walk(node)}
+        for key in list(page.behaviors.bindings):
+            if key.partition(".")[0] in removed_ids:
+                del page.behaviors.bindings[key]
+        for key in list(page.behaviors.events):
+            if key.partition(".")[0] in removed_ids:
+                del page.behaviors.events[key]
 
     def _insert_node(
         self,

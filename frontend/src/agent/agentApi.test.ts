@@ -1,14 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { generateAgentPatchStream } from "@/agent/agentApi";
+import {
+  appendAgentInstruction,
+  applyAgentRun,
+  generateAgentPatchStream,
+} from "@/agent/agentApi";
 import type { AgentRunResult, AgentStreamEvent } from "@/types/agent";
 import type { PageDocument } from "@/types/page";
 
 const result: AgentRunResult = {
   status: "awaiting_confirmation",
   baseRevision: "sha256:test",
+  patches: [],
   validationIssues: [],
   repairAttempts: 0,
+  replanCount: 0,
+  stateVersion: 1,
+  totalToolRounds: 0,
+  taskProgress: [],
+  reviews: [],
   trace: [
     {
       node: "validate_patch",
@@ -61,6 +71,44 @@ describe("generateAgentPatchStream", () => {
     expect(events[0].data).toMatchObject({
       node: "plan_task",
       message: "规划完成",
+    });
+  });
+
+  it("uses the run-scoped apply and instruction endpoints", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ applied: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            runId: "run 1",
+            status: "queued",
+            message: "queued",
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await applyAgentRun("run 1");
+    await appendAgentInstruction("run 1", "再添加一个按钮");
+
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/api/agent/runs/run%201/apply",
+    );
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "/api/agent/runs/run%201/instructions",
+    );
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      instruction: "再添加一个按钮",
     });
   });
 });

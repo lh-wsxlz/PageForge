@@ -1,24 +1,45 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
-from typing import TypedDict
+from inspect import signature
+from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from app.agent.models import AgentModel, AgentModelError
+from app.agent.models import (
+    AgentCancelledError,
+    AgentInterruptedError,
+    AgentModel,
+    AgentModelError,
+    ControlCheck,
+)
+from app.agent.usage import (
+    ModelUsageCapture,
+    capture_model_usage,
+    model_call_scope,
+    summarize_model_usage,
+)
 from app.schemas.agent import (
     AgentAssetSummary,
     AgentContext,
     AgentMemorySummary,
+    AgentModelCall,
     AgentPageNodeSummary,
     AgentPlan,
     AgentRequest,
+    AgentReviewDecision,
+    AgentRunCheckpoint,
     AgentRunResult,
     AgentRunStatus,
+    AgentTaskExecution,
+    AgentTaskProgress,
+    AgentTaskReview,
+    AgentTaskSpec,
     AgentTraceStep,
 )
-from app.schemas.page import ComponentNode, ValidationIssue
-from app.schemas.patch import PagePatch, PatchApplyResult
+from app.schemas.page import ComponentNode, PageDocument, ValidationIssue
+from app.schemas.patch import PagePatch, PatchApplyResult, PatchDiff
 from app.services.live_assets import (
     runtime_tokens,
     search_runtime_components,
@@ -26,20 +47,53 @@ from app.services.live_assets import (
 )
 from app.services.page_patch import PagePatchApplier
 from app.services.page_revision import page_revision
+from app.services.page_validator import PageValidator
+
+
+MAX_PLAN_TASKS = 8
+MAX_REPLANS = 2
+logger = logging.getLogger(__name__)
+
+ControlProvider = Callable[[], list[dict[str, Any]]]
 
 
 class AgentGraphState(TypedDict, total=False):
     request: AgentRequest
+    run_id: str | None
     base_revision: str
+    original_page: PageDocument
+    working_page: PageDocument
     context: AgentContext
     plan: AgentPlan
-    patch: PagePatch
-    apply_result: PatchApplyResult
-    issues: list[ValidationIssue]
+    task_progress: list[AgentTaskProgress]
+    current_task_id: str | None
+    current_feedback: list[str]
+    task_feedback: list[str]
+    current_execution: AgentTaskExecution | None
+    candidate_page: PageDocument | None
+    gate_diff: PatchDiff | None
+    current_id_mappings: dict[str, str]
+    current_review: AgentReviewDecision | None
+    accepted_patches: list[PagePatch]
+    reviews: list[AgentTaskReview]
+    id_mappings: dict[str, str]
+    validation_issues: list[ValidationIssue]
+    final_diff: PatchDiff | None
+    replan_count: int
     repair_attempts: int
+    total_tool_rounds: int
+    next_action: str
     status: str
     error: str | None
     trace: list[AgentTraceStep]
+    state_version: int
+    cancel_check: ControlCheck | None
+    interrupt_check: ControlCheck | None
+    control_provider: ControlProvider | None
+
+
+MemoryProvider = Callable[[str], list[AgentMemorySummary]]
+CheckpointHook = Callable[[AgentRunCheckpoint], None]
 
 
 def _trace(
@@ -47,11 +101,195 @@ def _trace(
     node: str,
     status: str,
     message: str,
+    *,
+    agent: str | None = None,
+    task_id: str | None = None,
 ) -> list[AgentTraceStep]:
     return [
         *state.get("trace", []),
-        AgentTraceStep(node=node, status=status, message=message),
+        AgentTraceStep(
+            node=node,
+            status=status,
+            message=message,
+            agent=agent,
+            task_id=task_id,
+        ),
     ]
+
+
+def _commit(
+    state: AgentGraphState,
+    *,
+    node: str,
+    status: str,
+    message: str,
+    agent: str | None = None,
+    task_id: str | None = None,
+    **updates: Any,
+) -> AgentGraphState:
+    next_status = updates.pop("state_status", None)
+    result: AgentGraphState = {
+        **updates,
+        "trace": _trace(
+            state,
+            node,
+            status,
+            message,
+            agent=agent,
+            task_id=task_id,
+        ),
+        "state_version": state.get("state_version", 0) + 1,
+    }
+    if next_status is not None:
+        result["status"] = next_status
+    return result
+
+
+def _is_cancelled(state: AgentGraphState) -> bool:
+    check = state.get("cancel_check")
+    return bool(check and check())
+
+
+def _cancel_state(
+    state: AgentGraphState,
+    node: str,
+) -> AgentGraphState:
+    return _commit(
+        state,
+        node=node,
+        status="error",
+        message="收到停止请求，已丢弃当前未提交结果。",
+        state_status="cancelled",
+        error="运行已取消。",
+    )
+
+
+def _next_control(
+    state: AgentGraphState,
+) -> dict[str, Any] | None:
+    provider = state.get("control_provider")
+    if provider is None:
+        return None
+    controls = provider()
+    if not controls:
+        return None
+    for kind in ("cancel", "page_changed"):
+        for item in controls:
+            if item.get("kind") == kind:
+                return item
+    amendments = [
+        str((item.get("payload") or {}).get("instruction") or "").strip()
+        for item in controls
+        if item.get("kind") == "amend_instruction"
+    ]
+    amendments = [item for item in amendments if item]
+    if amendments:
+        return {
+            "id": controls[-1].get("id"),
+            "kind": "amend_instruction",
+            "payload": {"instruction": "\n".join(amendments)},
+        }
+    return None
+
+
+def _page_changed_state(
+    state: AgentGraphState,
+    node: str,
+    control: dict[str, Any],
+) -> AgentGraphState:
+    payload = control.get("payload") or {}
+    revision = str(payload.get("revision") or "未知版本")
+    error = (
+        "检测到画布已被手动修改（版本 "
+        f"{revision}），已停止本次运行，避免覆盖你的编辑。"
+    )
+    return _commit(
+        state,
+        node=node,
+        status="error",
+        message=error,
+        agent="coordinator",
+        state_status="cancelled",
+        error=error,
+    )
+
+
+def _amend_state(
+    state: AgentGraphState,
+    node: str,
+    control: dict[str, Any],
+) -> AgentGraphState:
+    payload = control.get("payload") or {}
+    appended = str(payload.get("instruction") or "").strip()
+    if not appended:
+        return {}
+    request = state["request"].model_copy(
+        update={
+            "instruction": (
+                f"{state['request'].instruction}\n\n"
+                f"用户追加要求：{appended}"
+            )
+        }
+    )
+    context = (
+        state["context"].model_copy(update={"instruction": request.instruction})
+        if state.get("context")
+        else None
+    )
+    progress = state.get("task_progress", [])
+    current_task_id = state.get("current_task_id")
+    if current_task_id:
+        progress = _update_progress(
+            progress,
+            current_task_id,
+            status="replanned",
+        )
+    review = AgentReviewDecision(
+        decision="replan",
+        summary=f"用户追加要求：{appended}",
+        required_changes=[appended],
+    )
+    updates: dict[str, Any] = {
+        "request": request,
+        "context": context,
+        "task_progress": progress,
+        "current_review": review,
+        "current_execution": None,
+        "candidate_page": None,
+        "gate_diff": None,
+        "validation_issues": [],
+        "current_id_mappings": {},
+        "next_action": "replan",
+    }
+    return _commit(
+        state,
+        node=node,
+        status="ok",
+        message="收到用户追加要求，丢弃未提交候选结果并准备重规划。",
+        agent="coordinator",
+        state_status="running",
+        error=None,
+        **updates,
+    )
+
+
+def _handle_control(
+    state: AgentGraphState,
+    node: str,
+) -> AgentGraphState | None:
+    if _is_cancelled(state):
+        return _cancel_state(state, node)
+    control = _next_control(state)
+    if control is None:
+        return None
+    kind = str(control.get("kind") or "")
+    if kind == "cancel":
+        return _cancel_state(state, node)
+    if kind == "page_changed":
+        return _page_changed_state(state, node, control)
+    if kind == "amend_instruction":
+        return _amend_state(state, node, control)
+    return None
 
 
 def _page_tree(
@@ -72,7 +310,339 @@ def _page_tree(
     return items
 
 
-MemoryProvider = Callable[[str], list[AgentMemorySummary]]
+def _find_task(
+    plan: AgentPlan,
+    task_id: str | None,
+) -> AgentTaskSpec:
+    for task in plan.tasks:
+        if task.id == task_id:
+            return task
+    raise AgentModelError(f"找不到任务：{task_id}")
+
+
+def _find_progress(
+    progress: list[AgentTaskProgress],
+    task_id: str,
+) -> AgentTaskProgress:
+    for item in progress:
+        if item.task_id == task_id:
+            return item
+    raise AgentModelError(f"找不到任务进度：{task_id}")
+
+
+def _update_progress(
+    progress: list[AgentTaskProgress],
+    task_id: str,
+    **updates: Any,
+) -> list[AgentTaskProgress]:
+    result: list[AgentTaskProgress] = []
+    for item in progress:
+        if item.task_id == task_id:
+            result.append(item.model_copy(update=updates))
+        else:
+            result.append(item)
+    return result
+
+
+def _progress_map(
+    progress: list[AgentTaskProgress],
+) -> dict[str, AgentTaskProgress]:
+    return {item.task_id: item for item in progress}
+
+
+def _validate_task_graph(tasks: list[AgentTaskSpec]) -> None:
+    if not tasks:
+        raise AgentModelError("执行计划至少需要一个任务。")
+    if len(tasks) > MAX_PLAN_TASKS:
+        raise AgentModelError(
+            f"执行计划最多允许 {MAX_PLAN_TASKS} 个任务。"
+        )
+    task_ids = [task.id for task in tasks]
+    if len(task_ids) != len(set(task_ids)):
+        raise AgentModelError("执行计划包含重复的任务 ID。")
+    known = set(task_ids)
+    for task in tasks:
+        missing = [
+            dependency
+            for dependency in task.depends_on
+            if dependency not in known
+        ]
+        if missing:
+            raise AgentModelError(
+                f"任务 {task.id} 依赖不存在的任务：{', '.join(missing)}"
+            )
+        if task.id in task.depends_on:
+            raise AgentModelError(f"任务 {task.id} 不能依赖自身。")
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    task_map = {task.id: task for task in tasks}
+
+    def visit(task_id: str) -> None:
+        if task_id in visiting:
+            raise AgentModelError(
+                f"执行计划存在循环依赖，涉及任务 {task_id}。"
+            )
+        if task_id in visited:
+            return
+        visiting.add(task_id)
+        for dependency in task_map[task_id].depends_on:
+            visit(dependency)
+        visiting.remove(task_id)
+        visited.add(task_id)
+
+    for task_id in task_ids:
+        visit(task_id)
+
+
+def _normalize_execution_plan(
+    plan: AgentPlan,
+    context: AgentContext,
+) -> AgentPlan:
+    normalized = plan.model_copy(deep=True)
+    normalized.goal = normalized.goal or context.instruction
+    if not normalized.tasks:
+        title = normalized.summary.strip()[:120] or "执行用户请求"
+        normalized.tasks = [
+            AgentTaskSpec(
+                id="task-1",
+                title=title,
+                objective=normalized.summary,
+                target_node_ids=(
+                    [normalized.target_node_id]
+                    if normalized.target_node_id
+                    else []
+                ),
+                acceptance_criteria=[normalized.summary],
+            )
+        ]
+    _validate_task_graph(normalized.tasks)
+    return normalized
+
+
+def _merge_progress(
+    plan: AgentPlan,
+    existing: list[AgentTaskProgress],
+) -> list[AgentTaskProgress]:
+    existing_by_id = _progress_map(existing)
+    return [
+        existing_by_id.get(task.id, AgentTaskProgress(task_id=task.id))
+        for task in plan.tasks
+    ]
+
+
+def _task_review(
+    task: AgentTaskSpec,
+    attempt: int,
+    decision: AgentReviewDecision,
+) -> AgentTaskReview:
+    return AgentTaskReview(
+        task_id=task.id,
+        attempt=attempt,
+        decision=decision.decision,
+        summary=decision.summary,
+        required_changes=decision.required_changes,
+        failed_criteria=decision.failed_criteria,
+    )
+
+
+def _gate_issues(
+    task: AgentTaskSpec,
+    execution: AgentTaskExecution,
+    working_page: PageDocument,
+    applier: PagePatchApplier,
+) -> tuple[
+    list[ValidationIssue],
+    PageDocument | None,
+    PatchDiff | None,
+    PatchApplyResult | None,
+]:
+    if task.kind != "mutation":
+        if execution.patch is not None:
+            return (
+                [
+                    ValidationIssue(
+                        code="unexpected_mutation",
+                        path="patch",
+                        message="只读或验证任务不能提交页面修改。",
+                    )
+                ],
+                None,
+                None,
+                None,
+            )
+        return [], working_page.model_copy(deep=True), None, None
+
+    if execution.status == "blocked":
+        return (
+            [
+                ValidationIssue(
+                    code="task_blocked",
+                    path="status",
+                    message=execution.summary,
+                )
+            ],
+            None,
+            None,
+            None,
+        )
+    if execution.patch is None:
+        return (
+            [
+                ValidationIssue(
+                    code="missing_patch",
+                    path="patch",
+                    message="修改任务必须提交 PagePatch。",
+                )
+            ],
+            None,
+            None,
+            None,
+        )
+
+    result = applier.apply(working_page, execution.patch)
+    if not result.applied:
+        return result.issues, None, None, result
+    if result.diff is None or not _has_diff(result.diff):
+        return (
+            [
+                ValidationIssue(
+                    code="no_page_change",
+                    path="patch",
+                    message="Patch 没有产生实际页面变化。",
+                )
+            ],
+            result.page,
+            result.diff,
+            result,
+        )
+    return [], result.page, result.diff, result
+
+
+def _has_diff(diff: PatchDiff) -> bool:
+    return any(
+        [
+            diff.added_nodes,
+            diff.removed_nodes,
+            diff.moved_nodes,
+            diff.changed_nodes,
+            diff.bindings_changed,
+            diff.events_changed,
+            diff.state_changed,
+            diff.page_name_changed,
+        ]
+    )
+
+
+def _execute_with_model(
+    model: AgentModel,
+    context: AgentContext,
+    plan: AgentPlan,
+    task: AgentTaskSpec,
+    working_page: PageDocument,
+    feedback: list[str],
+    cancel_check: ControlCheck | None,
+    interrupt_check: ControlCheck | None,
+) -> AgentTaskExecution:
+    executor = getattr(model, "execute_task", None)
+    if callable(executor):
+        parameters = signature(executor).parameters
+        control_kwargs: dict[str, Any] = {}
+        if "cancel_check" in parameters:
+            control_kwargs["cancel_check"] = cancel_check
+        if "interrupt_check" in parameters:
+            control_kwargs["interrupt_check"] = interrupt_check
+        result = executor(
+            context,
+            plan,
+            task,
+            working_page,
+            feedback,
+            **control_kwargs,
+        )
+        if isinstance(result, AgentTaskExecution):
+            return result
+        raise AgentModelError("执行模型返回了无效的任务结果。")
+
+    legacy_plan = AgentPlan(
+        intent=plan.intent,
+        summary=task.objective,
+        target_node_id=(
+            task.target_node_ids[0]
+            if task.target_node_ids
+            else plan.target_node_id
+        ),
+        target_position=plan.target_position,
+        goal=plan.goal,
+        tasks=plan.tasks,
+        final_acceptance_criteria=plan.final_acceptance_criteria,
+    )
+    patch = model.generate_patch(context, legacy_plan)
+    return AgentTaskExecution(
+        task_id=task.id,
+        summary=f"已完成任务“{task.title}”。",
+        patch=patch,
+    )
+
+
+def _plan_with_model(
+    model: AgentModel,
+    context: AgentContext,
+    cancel_check: ControlCheck | None,
+) -> AgentPlan:
+    planner = model.plan
+    if (
+        cancel_check is not None
+        and "cancel_check" in signature(planner).parameters
+    ):
+        return planner(context, cancel_check=cancel_check)
+    return planner(context)
+
+
+def _review_with_model(
+    model: AgentModel,
+    *,
+    context: AgentContext,
+    plan: AgentPlan,
+    task: AgentTaskSpec,
+    working_page: PageDocument,
+    execution: AgentTaskExecution,
+    candidate_page: PageDocument | None,
+    diff: PatchDiff | None,
+    validation_issues: list[ValidationIssue],
+    attempt: int,
+    feedback: list[str],
+    cancel_check: ControlCheck | None,
+    interrupt_check: ControlCheck | None,
+) -> AgentReviewDecision:
+    reviewer = getattr(model, "review_task", None)
+    if callable(reviewer):
+        parameters = signature(reviewer).parameters
+        control_kwargs: dict[str, Any] = {}
+        if "cancel_check" in parameters:
+            control_kwargs["cancel_check"] = cancel_check
+        if "interrupt_check" in parameters:
+            control_kwargs["interrupt_check"] = interrupt_check
+        result = reviewer(
+            context,
+            plan,
+            task,
+            working_page,
+            execution,
+            candidate_page,
+            diff,
+            validation_issues,
+            attempt,
+            feedback,
+            **control_kwargs,
+        )
+        if isinstance(result, AgentReviewDecision):
+            return result
+        raise AgentModelError("审查模型返回了无效的审查结果。")
+    return AgentReviewDecision(
+        decision="pass",
+        summary="确定性校验通过。",
+    )
 
 
 def build_agent_graph(
@@ -80,31 +650,68 @@ def build_agent_graph(
     memory_provider: MemoryProvider | None = None,
 ):
     applier = PagePatchApplier()
+    page_validator = PageValidator()
 
     def normalize_request(state: AgentGraphState) -> AgentGraphState:
         request = state["request"].model_copy(deep=True)
         request.instruction = request.instruction.strip()
         revision = page_revision(request.page)
-        return {
-            "request": request,
-            "base_revision": revision,
-            "repair_attempts": 0,
-            "issues": [],
-            "status": "running",
-            "error": None,
-            "trace": _trace(
+        original = request.page.model_copy(deep=True)
+        base_validation = page_validator.validate(request.page)
+        if not base_validation.valid:
+            codes = ", ".join(
+                dict.fromkeys(issue.code for issue in base_validation.issues)
+            )
+            error = (
+                "当前页面未通过基础校验，无法安全应用 Agent 修改"
+                f"（{codes}）。"
+            )
+            return _commit(
                 state,
-                "normalize_request",
-                "ok",
-                f"已归一化请求，页面版本为 {revision}。",
-            ),
-        }
+                node="normalize_request",
+                status="error",
+                message=error,
+                base_revision=revision,
+                original_page=original,
+                working_page=original.model_copy(deep=True),
+                validation_issues=base_validation.issues,
+                state_status="failed",
+                error=error,
+            )
+        return _commit(
+            state,
+            node="normalize_request",
+            status="ok",
+            message=f"已归一化请求，页面版本为 {revision}。",
+            request=request,
+            base_revision=revision,
+            original_page=original,
+            working_page=original.model_copy(deep=True),
+            task_progress=[],
+            current_task_id=None,
+            current_feedback=[],
+            task_feedback=[],
+            current_execution=None,
+            candidate_page=None,
+            gate_diff=None,
+            current_id_mappings={},
+            current_review=None,
+            accepted_patches=[],
+            reviews=[],
+            id_mappings={},
+            validation_issues=[],
+            final_diff=None,
+            replan_count=0,
+            repair_attempts=0,
+            total_tool_rounds=0,
+            next_action="",
+            state_status="running",
+            error=None,
+        )
 
     def build_context(state: AgentGraphState) -> AgentGraphState:
         request = state["request"]
-        node_ids = {
-            item.id for item in _page_tree(request.page.root)
-        }
+        node_ids = {item.id for item in _page_tree(request.page.root)}
         selected_id = (
             request.selected_node_id
             if request.selected_node_id in node_ids
@@ -112,6 +719,7 @@ def build_agent_graph(
         )
         context = AgentContext(
             page=request.page,
+            original_page=request.page,
             instruction=request.instruction,
             selected_node_id=selected_id,
             base_revision=state["base_revision"],
@@ -122,15 +730,13 @@ def build_agent_graph(
                 else []
             ),
         )
-        return {
-            "context": context,
-            "trace": _trace(
-                state,
-                "build_context",
-                "ok",
-                f"已构建 {len(context.page_tree)} 个节点的页面上下文。",
-            ),
-        }
+        return _commit(
+            state,
+            node="build_context",
+            status="ok",
+            message=f"已构建 {len(context.page_tree)} 个节点的页面上下文。",
+            context=context,
+        )
 
     def retrieve_assets(state: AgentGraphState) -> AgentGraphState:
         context = state["context"]
@@ -165,157 +771,939 @@ def build_agent_graph(
                     id=token["id"],
                     kind="token",
                     title=token["label"],
-                    description=(
-                        f"{token['category']} / {token['cssVariable']}"
-                    ),
+                    description=f"{token['category']} / {token['cssVariable']}",
                 )
                 for token in runtime_tokens()
             }
         )
         assets = list(assets_by_key.values())
         updated_context = context.model_copy(update={"assets": assets})
-        return {
-            "context": updated_context,
-            "trace": _trace(
-                state,
-                "retrieve_assets",
-                "ok",
-                f"检索到 {len(assets)} 个组件、预设或 Token。",
-            ),
-        }
+        return _commit(
+            state,
+            node="retrieve_assets",
+            status="ok",
+            message=f"检索到 {len(assets)} 个组件、预设或 Token。",
+            context=updated_context,
+        )
 
-    def plan_task(state: AgentGraphState) -> AgentGraphState:
+    def plan_tasks(state: AgentGraphState) -> AgentGraphState:
+        if _is_cancelled(state):
+            return _cancel_state(state, "plan_tasks")
         try:
-            plan = model.plan(state["context"])
+            with model_call_scope(stage="plan_tasks"):
+                plan = _plan_with_model(
+                    model,
+                    state["context"],
+                    state.get("cancel_check"),
+                )
+        except AgentCancelledError:
+            return _cancel_state(state, "plan_tasks")
         except AgentModelError as error:
-            return {
-                "status": "failed",
-                "error": str(error),
-                "trace": _trace(
-                    state,
-                    "plan_task",
-                    "error",
-                    str(error),
-                ),
-            }
-        return {
-            "plan": plan,
-            "trace": _trace(
+            return _commit(
                 state,
-                "plan_task",
-                "ok",
-                plan.summary,
-            ),
-        }
+                node="plan_tasks",
+                status="error",
+                message=str(error),
+                agent="planner",
+                state_status="failed",
+                error=str(error),
+            )
+        return _commit(
+            state,
+            node="plan_tasks",
+            status="ok",
+            message=plan.summary,
+            agent="planner",
+            plan=plan,
+        )
 
-    def generate_patch(state: AgentGraphState) -> AgentGraphState:
-        issues = state.get("issues", [])
-        context = state["context"].model_copy(
-            update={"previous_issues": issues}
+    def validate_execution_plan(
+        state: AgentGraphState,
+    ) -> AgentGraphState:
+        if state.get("status") in {"failed", "cancelled"}:
+            return {}
+        try:
+            plan = _normalize_execution_plan(
+                state["plan"],
+                state["context"],
+            )
+            _validate_task_graph(plan.tasks)
+        except AgentModelError as error:
+            return _commit(
+                state,
+                node="validate_execution_plan",
+                status="error",
+                message=str(error),
+                state_status="failed",
+                error=str(error),
+            )
+        progress = _merge_progress(
+            plan,
+            state.get("task_progress", []),
+        )
+        return _commit(
+            state,
+            node="validate_execution_plan",
+            status="ok",
+            message=f"执行计划有效，共 {len(plan.tasks)} 个任务。",
+            plan=plan,
+            task_progress=progress,
+        )
+
+    def select_task(state: AgentGraphState) -> AgentGraphState:
+        control_state = _handle_control(state, "select_task")
+        if control_state is not None:
+            return control_state
+        plan = state["plan"]
+        progress = state.get("task_progress", [])
+        progress_by_id = _progress_map(progress)
+        skipped_ids: list[str] = []
+        for task in plan.tasks:
+            item = progress_by_id.get(
+                task.id,
+                AgentTaskProgress(task_id=task.id),
+            )
+            if (
+                task.kind != "mutation"
+                and item.status not in {"passed", "skipped"}
+            ):
+                progress = _update_progress(
+                    progress,
+                    task.id,
+                    status="skipped",
+                )
+                progress_by_id[task.id] = _find_progress(
+                    progress,
+                    task.id,
+                )
+                skipped_ids.append(task.id)
+
+        if all(
+            progress_by_id.get(task.id, AgentTaskProgress(task_id=task.id)).status
+            in {"passed", "skipped"}
+            for task in plan.tasks
+        ):
+            skipped_suffix = (
+                f"（已跳过 {len(skipped_ids)} 个由 Gate/Reviewer 覆盖的只读或验证任务）"
+                if skipped_ids
+                else ""
+            )
+            return _commit(
+                state,
+                node="select_task",
+                status="ok",
+                message=f"所有任务均已处理{skipped_suffix}，准备最终校验。",
+                next_action="final",
+                task_progress=progress,
+            )
+
+        selected: AgentTaskSpec | None = None
+        for task in plan.tasks:
+            item = progress_by_id.get(
+                task.id,
+                AgentTaskProgress(task_id=task.id),
+            )
+            if item.status not in {"pending", "revise"}:
+                continue
+            dependencies_passed = all(
+                progress_by_id.get(
+                    dependency,
+                    AgentTaskProgress(task_id=dependency),
+                ).status
+                in {"passed", "skipped"}
+                for dependency in task.depends_on
+            )
+            if dependencies_passed:
+                selected = task
+                break
+
+        if selected is None:
+            return _commit(
+                state,
+                node="select_task",
+                status="error",
+                message="没有可执行的剩余任务，任务依赖无法满足。",
+                state_status="failed",
+                error="任务依赖无法满足。",
+                next_action="stop",
+            )
+
+        item = progress_by_id.get(
+            selected.id,
+            AgentTaskProgress(task_id=selected.id),
+        )
+        attempts = item.attempts + 1
+        repair_attempts = state.get("repair_attempts", 0) + (
+            1 if attempts > 1 else 0
+        )
+        progress = _update_progress(
+            progress,
+            selected.id,
+            status="running",
+            attempts=attempts,
+        )
+        feedback = list(state.get("task_feedback", []))
+        return _commit(
+            state,
+            node="select_task",
+            status="ok",
+            message=(
+                f"开始任务“{selected.title}”（第 {attempts} 次尝试）"
+                + (
+                    f"，已跳过 {len(skipped_ids)} 个非修改任务。"
+                    if skipped_ids
+                    else "。"
+                )
+            ),
+            next_action="execute",
+            current_task_id=selected.id,
+            current_feedback=feedback,
+            task_feedback=[],
+            current_execution=None,
+            candidate_page=None,
+            gate_diff=None,
+            current_id_mappings={},
+            current_review=None,
+            validation_issues=[],
+            task_progress=progress,
+            repair_attempts=repair_attempts,
+        )
+
+    def execute_task(state: AgentGraphState) -> AgentGraphState:
+        control_state = _handle_control(state, "execute_task")
+        if control_state is not None:
+            return control_state
+        task = _find_task(state["plan"], state.get("current_task_id"))
+        working_page = state["working_page"]
+        execution_context = state["context"].model_copy(
+            update={
+                "page": working_page,
+                "original_page": state["original_page"],
+                "base_revision": page_revision(working_page),
+                "page_tree": _page_tree(working_page.root),
+            }
         )
         try:
-            patch = model.generate_patch(context, state["plan"])
+            attempt = _find_progress(
+                state.get("task_progress", []),
+                task.id,
+            ).attempts
+            with model_call_scope(
+                stage="execute_task",
+                task_id=task.id,
+                attempt=attempt,
+            ):
+                execution = _execute_with_model(
+                    model,
+                    execution_context,
+                    state["plan"],
+                    task,
+                    working_page,
+                    state.get("current_feedback", []),
+                    state.get("cancel_check"),
+                    state.get("interrupt_check"),
+                )
+        except AgentCancelledError:
+            return _cancel_state(state, "execute_task")
+        except AgentInterruptedError:
+            handled = _handle_control(state, "execute_task")
+            return (
+                handled
+                if handled is not None
+                else _cancel_state(state, "execute_task")
+            )
         except AgentModelError as error:
-            return {
-                "status": "failed",
-                "error": str(error),
-                "trace": _trace(
-                    state,
-                    "generate_patch",
-                    "error",
-                    str(error),
-                ),
-            }
-
-        retry = state.get("repair_attempts", 0)
-        message = (
-            f"已根据校验错误生成第 {retry} 次修复 Patch。"
-            if retry
-            else "已生成 PagePatch。"
-        )
-        return {
-            "patch": patch,
-            "trace": _trace(state, "generate_patch", "ok", message),
-        }
-
-    def validate_patch(state: AgentGraphState) -> AgentGraphState:
-        result = applier.apply(state["request"].page, state["patch"])
-        if result.applied:
-            return {
-                "apply_result": result,
-                "issues": [],
-                "status": AgentRunStatus.AWAITING_CONFIRMATION.value,
-                "trace": _trace(
-                    state,
-                    "validate_patch",
-                    "ok",
-                    "Patch 已通过整页校验，等待用户确认。",
-                ),
-            }
-
-        attempts = state.get("repair_attempts", 0)
-        if attempts < 2:
-            return {
-                "apply_result": result,
-                "issues": result.issues,
-                "repair_attempts": attempts + 1,
-                "status": "repairing",
-                "trace": _trace(
-                    state,
-                    "validate_patch",
-                    "error",
-                    f"Patch 校验失败，准备第 {attempts + 1} 次修复。",
-                ),
-            }
-
-        codes = ", ".join(issue.code for issue in result.issues)
-        return {
-            "apply_result": result,
-            "issues": result.issues,
-            "status": AgentRunStatus.FAILED.value,
-            "error": f"两次自动修复后仍校验失败：{codes}",
-            "trace": _trace(
+            return _commit(
                 state,
-                "validate_patch",
-                "error",
-                "已达到两次自动修复上限。",
+                node="execute_task",
+                status="error",
+                message=str(error),
+                agent="executor",
+                task_id=task.id,
+                state_status="failed",
+                error=str(error),
+            )
+        if execution.task_id != task.id:
+            error = (
+                f"Executor 返回了错误的任务 ID：{execution.task_id}，"
+                f"预期 {task.id}。"
+            )
+            return _commit(
+                state,
+                node="execute_task",
+                status="error",
+                message=error,
+                agent="executor",
+                task_id=task.id,
+                state_status="failed",
+                error=error,
+            )
+        progress = _update_progress(
+            state.get("task_progress", []),
+            task.id,
+            summaries=[
+                *_find_progress(
+                    state.get("task_progress", []),
+                    task.id,
+                ).summaries,
+                execution.summary,
+            ],
+        )
+        return _commit(
+            state,
+            node="execute_task",
+            status="ok",
+            message=execution.summary,
+            agent="executor",
+            task_id=task.id,
+            current_execution=execution,
+            task_progress=progress,
+            total_tool_rounds=(
+                state.get("total_tool_rounds", 0)
+                + execution.tool_rounds
             ),
+        )
+
+    def deterministic_gate(state: AgentGraphState) -> AgentGraphState:
+        control_state = _handle_control(state, "deterministic_gate")
+        if control_state is not None:
+            return control_state
+        task = _find_task(state["plan"], state.get("current_task_id"))
+        execution = state.get("current_execution")
+        if execution is None:
+            return _commit(
+                state,
+                node="deterministic_gate",
+                status="error",
+                message="没有可校验的执行结果。",
+                agent="validator",
+                task_id=task.id,
+                state_status="failed",
+                error="没有可校验的执行结果。",
+            )
+        issues, candidate, diff, apply_result = _gate_issues(
+            task,
+            execution,
+            state["working_page"],
+            applier,
+        )
+        mappings = (
+            apply_result.id_mappings
+            if apply_result is not None
+            else {}
+        )
+        if issues:
+            item = _find_progress(
+                state.get("task_progress", []),
+                task.id,
+            )
+            terminal = item.attempts >= task.max_attempts
+            codes = ", ".join(issue.code for issue in issues)
+            progress = _update_progress(
+                state.get("task_progress", []),
+                task.id,
+                status="failed" if terminal else "revise",
+            )
+            return _commit(
+                state,
+                node="deterministic_gate",
+                status="error",
+                message=(
+                    f"任务确定性校验失败（{codes}）。"
+                    if terminal
+                    else f"任务确定性校验失败（{codes}），准备返工。"
+                ),
+                agent="validator",
+                task_id=task.id,
+                validation_issues=issues,
+                candidate_page=candidate,
+                gate_diff=diff,
+                current_id_mappings=mappings,
+                task_progress=progress,
+                task_feedback=[issue.message for issue in issues],
+                state_status=(
+                    "failed"
+                    if terminal
+                    else state.get("status", "running")
+                ),
+                error=(
+                    f"任务 {task.title} 达到最大尝试次数。"
+                    if terminal
+                    else None
+                ),
+            )
+        return _commit(
+            state,
+            node="deterministic_gate",
+            status="ok",
+            message="候选 Patch 已通过确定性校验，提交 Reviewer 审查。",
+            agent="validator",
+            task_id=task.id,
+            validation_issues=[],
+            candidate_page=candidate,
+            gate_diff=diff,
+            current_id_mappings=mappings,
+        )
+
+    def review_task(state: AgentGraphState) -> AgentGraphState:
+        control_state = _handle_control(state, "review_task")
+        if control_state is not None:
+            return control_state
+        task = _find_task(state["plan"], state.get("current_task_id"))
+        execution = state.get("current_execution")
+        if execution is None:
+            return _commit(
+                state,
+                node="review_task",
+                status="error",
+                message="Reviewer 收不到执行结果。",
+                agent="reviewer",
+                task_id=task.id,
+                state_status="failed",
+                error="Reviewer 收不到执行结果。",
+            )
+        item = _find_progress(
+            state.get("task_progress", []),
+            task.id,
+        )
+        try:
+            with model_call_scope(
+                stage="review_task",
+                task_id=task.id,
+                attempt=item.attempts,
+            ):
+                review = _review_with_model(
+                    model,
+                    context=state["context"].model_copy(
+                        update={"page": state["working_page"]}
+                    ),
+                    plan=state["plan"],
+                    task=task,
+                    working_page=state["working_page"],
+                    execution=execution,
+                    candidate_page=state.get("candidate_page"),
+                    diff=state.get("gate_diff"),
+                    validation_issues=state.get("validation_issues", []),
+                    attempt=item.attempts,
+                    feedback=state.get("current_feedback", []),
+                    cancel_check=state.get("cancel_check"),
+                    interrupt_check=state.get("interrupt_check"),
+                )
+        except AgentCancelledError:
+            return _cancel_state(state, "review_task")
+        except AgentInterruptedError:
+            handled = _handle_control(state, "review_task")
+            return (
+                handled
+                if handled is not None
+                else _cancel_state(state, "review_task")
+            )
+        except AgentModelError as error:
+            return _commit(
+                state,
+                node="review_task",
+                status="error",
+                message=str(error),
+                agent="reviewer",
+                task_id=task.id,
+                state_status="failed",
+                error=str(error),
+            )
+        record = _task_review(task, item.attempts, review)
+        return _commit(
+            state,
+            node="review_task",
+            status="ok" if review.decision == "pass" else "error",
+            message=review.summary,
+            agent="reviewer",
+            task_id=task.id,
+            current_review=review,
+            reviews=[*state.get("reviews", []), record],
+        )
+
+    def apply_review_decision(
+        state: AgentGraphState,
+    ) -> AgentGraphState:
+        control_state = _handle_control(state, "apply_review_decision")
+        if control_state is not None:
+            return control_state
+        task = _find_task(state["plan"], state.get("current_task_id"))
+        execution = state.get("current_execution")
+        review = state.get("current_review")
+        if execution is None or review is None:
+            return _commit(
+                state,
+                node="apply_review_decision",
+                status="error",
+                message="缺少执行结果或审查决定。",
+                agent="coordinator",
+                task_id=task.id,
+                state_status="failed",
+                error="缺少执行结果或审查决定。",
+            )
+        item = _find_progress(
+            state.get("task_progress", []),
+            task.id,
+        )
+        if review.decision == "pass":
+            accepted = list(state.get("accepted_patches", []))
+            if execution.patch is not None:
+                accepted.append(execution.patch)
+            mappings = {
+                **state.get("id_mappings", {}),
+                **state.get("current_id_mappings", {}),
+            }
+            progress = _update_progress(
+                state.get("task_progress", []),
+                task.id,
+                status="passed",
+                last_review=review,
+                patches_applied=item.patches_applied
+                + (1 if execution.patch is not None else 0),
+            )
+            return _commit(
+                state,
+                node="apply_review_decision",
+                status="ok",
+                message=f"任务“{task.title}”已通过并写入工作副本。",
+                agent="coordinator",
+                task_id=task.id,
+                working_page=(
+                    state.get("candidate_page")
+                    if state.get("candidate_page") is not None
+                    else state["working_page"]
+                ),
+                accepted_patches=accepted,
+                id_mappings=mappings,
+                task_progress=progress,
+                current_execution=None,
+                current_review=None,
+                current_task_id=None,
+                current_feedback=[],
+                task_feedback=[],
+                candidate_page=None,
+                gate_diff=None,
+                current_id_mappings={},
+                validation_issues=[],
+            )
+
+        if review.decision == "revise":
+            terminal = item.attempts >= task.max_attempts
+            progress = _update_progress(
+                state.get("task_progress", []),
+                task.id,
+                status="failed" if terminal else "revise",
+                last_review=review,
+            )
+            return _commit(
+                state,
+                node="apply_review_decision",
+                status="error",
+                message=(
+                    f"任务“{task.title}”达到最大尝试次数。"
+                    if terminal
+                    else f"Reviewer 要求返工：{review.summary}"
+                ),
+                agent="coordinator",
+                task_id=task.id,
+                task_progress=progress,
+                task_feedback=(
+                    review.required_changes or [review.summary]
+                ),
+                state_status="failed" if terminal else "running",
+                error=(
+                    f"任务 {task.title} 达到最大尝试次数。"
+                    if terminal
+                    else None
+                ),
+            )
+
+        if review.decision == "replan":
+            progress = _update_progress(
+                state.get("task_progress", []),
+                task.id,
+                status="replanned",
+                last_review=review,
+            )
+            replan_terminal = state.get("replan_count", 0) >= MAX_REPLANS
+            return _commit(
+                state,
+                node="apply_review_decision",
+                status="error",
+                message=(
+                    "已达到最大重规划次数。"
+                    if replan_terminal
+                    else f"Reviewer 要求重规划：{review.summary}"
+                ),
+                agent="coordinator",
+                task_id=task.id,
+                task_progress=progress,
+                state_status="failed" if replan_terminal else "running",
+                error="已达到最大重规划次数。" if replan_terminal else None,
+            )
+
+        progress = _update_progress(
+            state.get("task_progress", []),
+            task.id,
+            status="failed",
+            last_review=review,
+        )
+        return _commit(
+            state,
+            node="apply_review_decision",
+            status="error",
+            message=review.summary,
+            agent="coordinator",
+            task_id=task.id,
+            task_progress=progress,
+            state_status="failed",
+            error=review.summary,
+        )
+
+    def replan_tasks(state: AgentGraphState) -> AgentGraphState:
+        if _is_cancelled(state):
+            return _cancel_state(state, "replan_tasks")
+        next_count = state.get("replan_count", 0) + 1
+        if next_count > MAX_REPLANS:
+            return _commit(
+                state,
+                node="replan_tasks",
+                status="error",
+                message="已达到最大重规划次数。",
+                agent="planner",
+                state_status="failed",
+                error="已达到最大重规划次数。",
+            )
+
+        old_plan = state["plan"]
+        old_progress = state.get("task_progress", [])
+        passed_ids = {
+            item.task_id
+            for item in old_progress
+            if item.status == "passed"
         }
+        retained_tasks = [
+            task for task in old_plan.tasks if task.id in passed_ids
+        ]
+        current_review = state.get("current_review")
+        reason = (
+            current_review.summary
+            if current_review is not None
+            else "任务计划需要调整。"
+        )
+        completed_summary = "；".join(
+            f"{task.id}: {task.title}" for task in retained_tasks
+        )
+        replan_instruction = (
+            f"{state['request'].instruction}\n\n"
+            f"此前任务需要重规划：{reason}\n"
+            "请基于当前工作页面只规划尚未完成的工作。"
+        )
+        if completed_summary:
+            replan_instruction += f"\n已经完成且不要重复：{completed_summary}"
+        working_page = state["working_page"]
+        replan_context = state["context"].model_copy(
+            update={
+                "page": working_page,
+                "original_page": state["original_page"],
+                "base_revision": page_revision(working_page),
+                "instruction": replan_instruction,
+                "page_tree": _page_tree(working_page.root),
+                "previous_issues": [
+                    ValidationIssue(
+                        code="review_replan",
+                        path="review",
+                        message=reason,
+                    )
+                ],
+            }
+        )
+        try:
+            with model_call_scope(stage="replan_tasks"):
+                replanned = _plan_with_model(
+                    model,
+                    replan_context,
+                    state.get("cancel_check"),
+                )
+            replanned = _normalize_execution_plan(
+                replanned,
+                replan_context,
+            )
+        except AgentCancelledError:
+            return _cancel_state(state, "replan_tasks")
+        except AgentModelError as error:
+            return _commit(
+                state,
+                node="replan_tasks",
+                status="error",
+                message=str(error),
+                agent="planner",
+                state_status="failed",
+                error=str(error),
+            )
 
-    def after_plan(state: AgentGraphState) -> str:
-        return END if state.get("status") == "failed" else "generate_patch"
+        prefix = f"r{next_count}-"
+        new_tasks = [
+            task.model_copy(
+                update={
+                    "id": prefix + task.id,
+                    "depends_on": [
+                        prefix + dependency
+                        for dependency in task.depends_on
+                    ],
+                }
+            )
+            for task in replanned.tasks
+        ]
+        new_plan = replanned.model_copy(
+            update={
+                "tasks": [*retained_tasks, *new_tasks],
+                "summary": (
+                    f"第 {next_count} 次重规划：{replanned.summary}"
+                ),
+                "goal": state["request"].instruction,
+            }
+        )
+        try:
+            _validate_task_graph(new_plan.tasks)
+        except AgentModelError as error:
+            return _commit(
+                state,
+                node="replan_tasks",
+                status="error",
+                message=str(error),
+                agent="planner",
+                state_status="failed",
+                error=str(error),
+            )
+        retained_progress = [
+            item
+            for item in old_progress
+            if item.task_id in passed_ids
+        ]
+        progress = [
+            *retained_progress,
+            *[
+                AgentTaskProgress(task_id=task.id)
+                for task in new_tasks
+            ],
+        ]
+        return _commit(
+            state,
+            node="replan_tasks",
+            status="ok",
+            message=(
+                f"Planner 完成第 {next_count} 次重规划，"
+                f"新增 {len(new_tasks)} 个剩余任务。"
+            ),
+            agent="planner",
+            plan=new_plan,
+            task_progress=progress,
+            replan_count=next_count,
+            current_task_id=None,
+            current_feedback=[],
+            task_feedback=[],
+            current_execution=None,
+            candidate_page=None,
+            gate_diff=None,
+            current_review=None,
+            current_id_mappings={},
+            validation_issues=[],
+        )
 
-    def after_generate(state: AgentGraphState) -> str:
-        return END if state.get("status") == "failed" else "validate_patch"
+    def final_validation(state: AgentGraphState) -> AgentGraphState:
+        control_state = _handle_control(state, "final_validation")
+        if control_state is not None:
+            return control_state
+        task_map = {task.id: task for task in state["plan"].tasks}
+        progress_map = _progress_map(state.get("task_progress", []))
+        incomplete = [
+            task_id
+            for task_id in task_map
+            if progress_map.get(task_id) is None
+            or progress_map[task_id].status not in {"passed", "skipped"}
+        ]
+        if incomplete:
+            error = f"仍有未完成任务：{', '.join(incomplete)}"
+            return _commit(
+                state,
+                node="final_validation",
+                status="error",
+                message=error,
+                agent="validator",
+                state_status="failed",
+                error=error,
+            )
 
-    def after_validation(state: AgentGraphState) -> str:
-        return "generate_patch" if state.get("status") == "repairing" else END
+        validation = page_validator.validate(state["working_page"])
+        if not validation.valid:
+            return _commit(
+                state,
+                node="final_validation",
+                status="error",
+                message="最终页面没有通过整页校验。",
+                agent="validator",
+                validation_issues=validation.issues,
+                state_status="failed",
+                error="最终页面没有通过整页校验。",
+            )
+        patches = state.get("accepted_patches", [])
+        if not patches:
+            return _commit(
+                state,
+                node="final_validation",
+                status="error",
+                message="执行计划没有产生可应用的页面修改。",
+                agent="validator",
+                state_status="failed",
+                error="执行计划没有产生可应用的页面修改。",
+            )
+
+        diff = applier.diff(
+            state["original_page"],
+            state["working_page"],
+        )
+        if not _has_diff(diff):
+            return _commit(
+                state,
+                node="final_validation",
+                status="error",
+                message="累计修改没有产生最终页面差异。",
+                agent="validator",
+                state_status="failed",
+                error="累计修改没有产生最终页面差异。",
+            )
+        return _commit(
+            state,
+            node="final_validation",
+            status="ok",
+            message=(
+                f"最终页面校验通过，共通过 {len(patches)} 个 Patch，"
+                "等待用户确认。"
+            ),
+            agent="validator",
+            final_diff=diff,
+            validation_issues=[],
+            state_status=AgentRunStatus.AWAITING_CONFIRMATION.value,
+        )
+
+    def after_plan_validation(state: AgentGraphState) -> str:
+        if state.get("status") in {"failed", "cancelled"}:
+            return END
+        return "select_task"
+
+    def after_normalize(state: AgentGraphState) -> str:
+        if state.get("status") in {"failed", "cancelled"}:
+            return END
+        return "build_context"
+
+    def after_select(state: AgentGraphState) -> str:
+        if state.get("status") in {"failed", "cancelled"}:
+            return END
+        if state.get("next_action") == "replan":
+            return "replan_tasks"
+        if state.get("next_action") == "final":
+            return "final_validation"
+        if state.get("next_action") == "execute":
+            return "execute_task"
+        return END
+
+    def after_execute(state: AgentGraphState) -> str:
+        if state.get("status") in {"failed", "cancelled"}:
+            return END
+        if state.get("next_action") == "replan":
+            return "replan_tasks"
+        return "deterministic_gate"
+
+    def after_gate(state: AgentGraphState) -> str:
+        if state.get("status") in {"failed", "cancelled"}:
+            return END
+        if state.get("next_action") == "replan":
+            return "replan_tasks"
+        if state.get("validation_issues"):
+            return "select_task"
+        return "review_task"
+
+    def after_review(state: AgentGraphState) -> str:
+        if state.get("status") in {"failed", "cancelled"}:
+            return END
+        if state.get("next_action") == "replan":
+            return "replan_tasks"
+        return "apply_review_decision"
+
+    def after_apply_review(state: AgentGraphState) -> str:
+        if state.get("status") in {"failed", "cancelled"}:
+            return END
+        if state.get("next_action") == "replan":
+            return "replan_tasks"
+        review = state.get("current_review")
+        if review is not None and review.decision == "replan":
+            return "replan_tasks"
+        return "select_task"
+
+    def after_final_validation(state: AgentGraphState) -> str:
+        if state.get("next_action") == "replan":
+            return "replan_tasks"
+        return END
 
     graph = StateGraph(AgentGraphState)
     graph.add_node("normalize_request", normalize_request)
     graph.add_node("build_context", build_context)
     graph.add_node("retrieve_assets", retrieve_assets)
-    graph.add_node("plan_task", plan_task)
-    graph.add_node("generate_patch", generate_patch)
-    graph.add_node("validate_patch", validate_patch)
+    graph.add_node("plan_tasks", plan_tasks)
+    graph.add_node("validate_execution_plan", validate_execution_plan)
+    graph.add_node("select_task", select_task)
+    graph.add_node("execute_task", execute_task)
+    graph.add_node("deterministic_gate", deterministic_gate)
+    graph.add_node("review_task", review_task)
+    graph.add_node("apply_review_decision", apply_review_decision)
+    graph.add_node("replan_tasks", replan_tasks)
+    graph.add_node("final_validation", final_validation)
+
     graph.add_edge(START, "normalize_request")
-    graph.add_edge("normalize_request", "build_context")
+    graph.add_conditional_edges(
+        "normalize_request",
+        after_normalize,
+        ["build_context", END],
+    )
     graph.add_edge("build_context", "retrieve_assets")
-    graph.add_edge("retrieve_assets", "plan_task")
+    graph.add_edge("retrieve_assets", "plan_tasks")
+    graph.add_edge("plan_tasks", "validate_execution_plan")
     graph.add_conditional_edges(
-        "plan_task",
-        after_plan,
-        ["generate_patch", END],
+        "validate_execution_plan",
+        after_plan_validation,
+        ["select_task", END],
     )
     graph.add_conditional_edges(
-        "generate_patch",
-        after_generate,
-        ["validate_patch", END],
+        "select_task",
+        after_select,
+        ["execute_task", "final_validation", "replan_tasks", END],
     )
     graph.add_conditional_edges(
-        "validate_patch",
-        after_validation,
-        ["generate_patch", END],
+        "execute_task",
+        after_execute,
+        ["deterministic_gate", "replan_tasks", END],
+    )
+    graph.add_conditional_edges(
+        "deterministic_gate",
+        after_gate,
+        ["review_task", "select_task", "replan_tasks", END],
+    )
+    graph.add_conditional_edges(
+        "review_task",
+        after_review,
+        ["apply_review_decision", "replan_tasks", END],
+    )
+    graph.add_conditional_edges(
+        "apply_review_decision",
+        after_apply_review,
+        ["select_task", "replan_tasks", END],
+    )
+    graph.add_edge("replan_tasks", "validate_execution_plan")
+    graph.add_conditional_edges(
+        "final_validation",
+        after_final_validation,
+        ["replan_tasks", END],
     )
     return graph.compile()
 
@@ -328,55 +1716,205 @@ class AgentRunService:
     ) -> None:
         self._graph = build_agent_graph(model, memory_provider)
 
-    def run(self, request: AgentRequest) -> AgentRunResult:
-        state = self._graph.invoke(
-            {
-                "request": request,
-                "trace": [],
-            }
-        )
-        return self._result_from_state(state)
+    def run(
+        self,
+        request: AgentRequest,
+        *,
+        run_id: str | None = None,
+        checkpoint_hook: CheckpointHook | None = None,
+        control_provider: ControlProvider | None = None,
+        interrupt_check: ControlCheck | None = None,
+    ) -> AgentRunResult:
+        with capture_model_usage() as usage:
+            state = self._invoke(
+                request,
+                run_id=run_id,
+                cancel_check=None,
+                interrupt_check=interrupt_check,
+                checkpoint_hook=checkpoint_hook,
+                control_provider=control_provider,
+                model_calls=usage.calls,
+            )
+        return self._result_from_state(state, usage.calls)
 
     def stream(
         self,
         request: AgentRequest,
+        *,
+        run_id: str | None = None,
+        cancel_check: ControlCheck | None = None,
+        interrupt_check: ControlCheck | None = None,
+        checkpoint_hook: CheckpointHook | None = None,
+        control_provider: ControlProvider | None = None,
     ) -> Iterator[tuple[str, AgentTraceStep | AgentRunResult]]:
-        state: AgentGraphState = {
+        initial: AgentGraphState = {
             "request": request,
+            "run_id": run_id,
             "trace": [],
+            "state_version": 0,
+            "cancel_check": cancel_check,
+            "interrupt_check": interrupt_check,
+            "control_provider": control_provider,
         }
-        for chunk in self._graph.stream(state, stream_mode="updates"):
+        state = initial
+        usage = ModelUsageCapture()
+        updates = iter(
+            self._graph.stream(initial, stream_mode="updates")
+        )
+        while True:
+            try:
+                # Keep the context local to one graph advance so SSE yields
+                # cannot resume the generator in a different Context.
+                with capture_model_usage(usage):
+                    chunk = next(updates)
+            except StopIteration:
+                break
             for update in chunk.values():
                 if not isinstance(update, dict):
                     continue
-                state.update(update)
+                state = {**state, **update}
+                if checkpoint_hook is not None:
+                    checkpoint_hook(
+                        self._checkpoint_from_state(
+                            state,
+                            usage.calls,
+                        )
+                    )
                 trace = update.get("trace")
                 if trace:
+                    _log_trace_step(run_id, trace[-1])
                     yield "trace", trace[-1]
+        yield "result", self._result_from_state(state, usage.calls)
 
-        yield "result", self._result_from_state(state)
+    def _invoke(
+        self,
+        request: AgentRequest,
+        *,
+        run_id: str | None,
+        cancel_check: ControlCheck | None,
+        interrupt_check: ControlCheck | None,
+        checkpoint_hook: CheckpointHook | None,
+        control_provider: ControlProvider | None,
+        model_calls: list[AgentModelCall] | None = None,
+    ) -> AgentGraphState:
+        initial: AgentGraphState = {
+            "request": request,
+            "run_id": run_id,
+            "trace": [],
+            "state_version": 0,
+            "cancel_check": cancel_check,
+            "interrupt_check": interrupt_check,
+            "control_provider": control_provider,
+        }
+        state = initial
+        for chunk in self._graph.stream(initial, stream_mode="updates"):
+            for update in chunk.values():
+                if not isinstance(update, dict):
+                    continue
+                state = {**state, **update}
+                trace = update.get("trace")
+                if trace:
+                    _log_trace_step(run_id, trace[-1])
+                if checkpoint_hook is not None:
+                    checkpoint_hook(
+                        self._checkpoint_from_state(
+                            state,
+                            model_calls,
+                        )
+                    )
+        return state
 
     @staticmethod
-    def _result_from_state(state: AgentGraphState) -> AgentRunResult:
-        apply_result = state.get("apply_result")
-        status = AgentRunStatus(state.get("status", "failed"))
+    def _checkpoint_from_state(
+        state: AgentGraphState,
+        model_calls: list[AgentModelCall] | None = None,
+    ) -> AgentRunCheckpoint:
+        calls = list(model_calls or [])
+        return AgentRunCheckpoint(
+            run_id=state.get("run_id"),
+            version=state.get("state_version", 0),
+            status=state.get("status", "failed"),
+            base_revision=state.get("base_revision", ""),
+            plan=state.get("plan"),
+            working_page=state.get("working_page"),
+            task_progress=state.get("task_progress", []),
+            accepted_patches=state.get("accepted_patches", []),
+            reviews=state.get("reviews", []),
+            replan_count=state.get("replan_count", 0),
+            repair_attempts=state.get("repair_attempts", 0),
+            total_tool_rounds=state.get("total_tool_rounds", 0),
+            token_usage=summarize_model_usage(calls),
+            model_calls=calls,
+            trace=state.get("trace", []),
+            error=state.get("error"),
+        )
+
+    @staticmethod
+    def _result_from_state(
+        state: AgentGraphState,
+        model_calls: list[AgentModelCall] | None = None,
+    ) -> AgentRunResult:
+        calls = list(model_calls or [])
+        raw_status = state.get("status", "failed")
+        try:
+            status = AgentRunStatus(raw_status)
+        except ValueError:
+            status = AgentRunStatus.FAILED
+        patches = state.get("accepted_patches", [])
+        working_page = state.get("working_page")
+        validation_issues = (
+            state.get("validation_issues", [])
+            if status != AgentRunStatus.AWAITING_CONFIRMATION
+            else []
+        )
         return AgentRunResult(
             status=status,
             base_revision=state["base_revision"],
+            run_id=state.get("run_id"),
             plan=state.get("plan"),
-            patch=state.get("patch"),
-            diff=apply_result.diff if apply_result else None,
-            candidate_revision=apply_result.revision if apply_result else None,
-            validation_issues=apply_result.issues if apply_result else [],
+            patch=patches[0] if len(patches) == 1 else None,
+            patches=patches,
+            diff=(
+                state.get("final_diff")
+                if status == AgentRunStatus.AWAITING_CONFIRMATION
+                else None
+            ),
+            candidate_revision=(
+                page_revision(working_page)
+                if working_page is not None
+                and status == AgentRunStatus.AWAITING_CONFIRMATION
+                else None
+            ),
+            validation_issues=validation_issues,
             repair_attempts=state.get("repair_attempts", 0),
+            replan_count=state.get("replan_count", 0),
+            state_version=state.get("state_version", 0),
+            total_tool_rounds=state.get("total_tool_rounds", 0),
+            token_usage=summarize_model_usage(calls),
+            model_calls=calls,
+            task_progress=state.get("task_progress", []),
+            reviews=state.get("reviews", []),
             trace=state.get("trace", []),
             assets=(
                 state["context"].assets
                 if state.get("context")
                 else []
             ),
-            id_mappings=(
-                apply_result.id_mappings if apply_result else {}
-            ),
+            id_mappings=state.get("id_mappings", {}),
             error=state.get("error"),
         )
+
+
+def _log_trace_step(
+    run_id: str | None,
+    step: AgentTraceStep,
+) -> None:
+    logger.info(
+        "agent_trace run_id=%s node=%s agent=%s status=%s task_id=%s message=%s",
+        run_id or "-",
+        step.node,
+        step.agent or "-",
+        step.status,
+        step.task_id or "-",
+        step.message,
+    )

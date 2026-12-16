@@ -1,0 +1,435 @@
+<mxfile host="app.diagrams.net" modified="2026-12-16T00:00:00.000Z" agent="Codex" version="24.7.17">
+  <diagram id="agent-states" name="Agent 状态图">
+    <mxGraphModel dx="2200" dy="1500" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1850" pageHeight="1550" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <mxCell id="title" value="&lt;b&gt;PageForge Agent — 状态图&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;backend/app/agent/graph.py · chat_model.py · models.py · tools.py · run_store.py&lt;/font&gt;" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;fontSize=22;fontColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="30" y="20" width="1300" height="60" as="geometry" />
+        </mxCell>
+
+        <mxCell id="sec-main" value="页面 Agent 状态机 · graph.py::build_agent_graph / AgentRunService · schemas/agent.py" style="swimlane;whiteSpace=wrap;html=1;startSize=34;rounded=1;arcSize=8;fillColor=#000000;swimlaneFillColor=#FFFFFF;strokeColor=#000000;fontColor=#FFFFFF;verticalAlign=middle;align=left;spacingLeft=14;fontSize=14;fontStyle=1;connectable=0;" vertex="1" parent="1">
+          <mxGeometry x="30" y="90" width="1320" height="1010" as="geometry" />
+        </mxCell>
+
+        <mxCell id="start" value="&lt;b&gt;START&lt;/b&gt;&lt;br&gt;AgentRunService.run() / stream()&lt;br&gt;schemas/agent.py::AgentRequest" style="rounded=1;arcSize=30;whiteSpace=wrap;html=1;fillColor=#000000;strokeColor=#000000;fontColor=#FFFFFF;fontSize=11;align=center;verticalAlign=middle;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="160" width="220" height="95" as="geometry" />
+        </mxCell>
+
+        <mxCell id="normalize" value="&lt;b&gt;normalize_request&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::normalize_request&lt;/font&gt;&lt;br&gt;归一化 instruction · 计算 baseRevision&lt;br&gt;PageValidator 预检基础页面&lt;br&gt;无效页面直接失败，不调用模型&lt;br&gt;复制 original_page → working_page" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="320" y="160" width="220" height="115" as="geometry" />
+        </mxCell>
+
+        <mxCell id="context" value="&lt;b&gt;build_context&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::build_context&lt;/font&gt;&lt;br&gt;AgentContext&lt;br&gt;页面树 / selectedNodeId&lt;br&gt;MemoryService.search() → 最多 8 条" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="580" y="160" width="220" height="115" as="geometry" />
+        </mxCell>
+
+        <mxCell id="assets" value="&lt;b&gt;retrieve_assets&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::retrieve_assets&lt;/font&gt;&lt;br&gt;live_assets.py&lt;br&gt;search_runtime_components()&lt;br&gt;search_runtime_presets() · runtime_tokens()" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="840" y="160" width="220" height="115" as="geometry" />
+        </mxCell>
+
+        <mxCell id="planner" value="&lt;b&gt;plan_tasks · Agent1 Planner&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::plan_tasks&lt;br&gt;AgentModel.plan(context)&lt;/font&gt;&lt;br&gt;ChatModelAdapter.plan()&lt;br&gt;工具白名单：组件 / 预设 / Token / 样式&lt;br&gt;submit_plan → AgentPlan + tasks[]" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1100" y="160" width="220" height="135" as="geometry" />
+        </mxCell>
+
+        <mxCell id="validate-plan" value="&lt;b&gt;validate_execution_plan&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::validate_execution_plan&lt;/font&gt;&lt;br&gt;1–8 个任务 / ID 唯一&lt;br&gt;dependsOn 存在且无环&lt;br&gt;兼容旧版无 tasks 的 AgentPlan" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1100" y="360" width="220" height="120" as="geometry" />
+        </mxCell>
+
+        <mxCell id="select" value="&lt;b&gt;select_task&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::select_task&lt;/font&gt;&lt;br&gt;选择 pending / revise 且依赖已通过的任务&lt;br&gt;attempts += 1&lt;br&gt;安全点：_handle_control()" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="840" y="360" width="220" height="120" as="geometry" />
+        </mxCell>
+
+        <mxCell id="executor" value="&lt;b&gt;execute_task · Agent2 Executor&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::execute_task&lt;br&gt;AgentModel.execute_task()&lt;/font&gt;&lt;br&gt;ChatModelAdapter.execute_task()&lt;br&gt;tools.py::run_agent_tool()&lt;br&gt;读取页面 / Diff / 组件 / 校验 Patch&lt;br&gt;submit_task_execution → PagePatch" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="580" y="360" width="220" height="145" as="geometry" />
+        </mxCell>
+
+        <mxCell id="gate" value="&lt;b&gt;deterministic_gate&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::deterministic_gate&lt;/font&gt;&lt;br&gt;PagePatchApplier.apply(working_page, patch)&lt;br&gt;Revision / 组件 / 属性 / 整页语义&lt;br&gt;只读任务禁止提交 Patch&lt;br&gt;失败 → task_feedback → 返工" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="320" y="360" width="220" height="125" as="geometry" />
+        </mxCell>
+
+        <mxCell id="reviewer" value="&lt;b&gt;review_task · Agent3 Reviewer&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::review_task&lt;br&gt;AgentModel.review_task()&lt;/font&gt;&lt;br&gt;ChatModelAdapter.review_task()&lt;br&gt;只读：任务 / Patch / Diff / Gate 结果&lt;br&gt;submit_review_decision&lt;br&gt;pass | revise | replan | fail" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="360" width="220" height="150" as="geometry" />
+        </mxCell>
+
+        <mxCell id="apply-review" value="&lt;b&gt;apply_review_decision&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::apply_review_decision&lt;/font&gt;&lt;br&gt;唯一的状态提交者：协调器&lt;br&gt;pass → working_page + accepted_patches&lt;br&gt;revise → task_feedback → select_task&lt;br&gt;replan → replan_tasks · fail → FAILED" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="570" width="300" height="135" as="geometry" />
+        </mxCell>
+
+        <mxCell id="replan" value="&lt;b&gt;replan_tasks&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::replan_tasks&lt;/font&gt;&lt;br&gt;保留 passed 任务&lt;br&gt;AgentModel.plan(working_page + 反馈)&lt;br&gt;新任务 ID 加 rN- 前缀&lt;br&gt;最多 2 次重规划" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="580" y="590" width="220" height="115" as="geometry" />
+        </mxCell>
+
+        <mxCell id="final-validation" value="&lt;b&gt;final_validation&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::final_validation&lt;/font&gt;&lt;br&gt;所有任务 passed&lt;br&gt;PageValidator.validate(working_page)&lt;br&gt;PagePatchApplier.diff(original, working)&lt;br&gt;至少存在一个通过 Patch" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1100" y="570" width="220" height="125" as="geometry" />
+        </mxCell>
+
+        <mxCell id="awaiting" value="&lt;b&gt;AWAITING_CONFIRMATION&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;AgentRunStatus.AWAITING_CONFIRMATION&lt;/font&gt;&lt;br&gt;AgentRunResult：plan · patches[] · diff&lt;br&gt;taskProgress[] · reviews[] · trace[]&lt;br&gt;不自动写 MySQL" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1100" y="760" width="220" height="125" as="geometry" />
+        </mxCell>
+
+        <mxCell id="apply-run" value="&lt;b&gt;用户确认 / 事务应用&lt;/b&gt;&lt;br&gt;&lt;font face=Consolas&gt;main.py::apply_agent_run()&lt;/font&gt;&lt;br&gt;按 acceptedPatches 顺序应用到 request.page&lt;br&gt;workspace_repository.save_page_if_revision()&lt;br&gt;检查 pages.revision = result.baseRevision&lt;br&gt;冲突 → 409；成功 → pages + page_versions" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#000000;strokeColor=#000000;fontColor=#FFFFFF;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1100" y="930" width="220" height="135" as="geometry" />
+        </mxCell>
+
+        <mxCell id="failed" value="&lt;b&gt;FAILED / CANCELLED&lt;/b&gt;&lt;br&gt;AgentRunStatus.FAILED · CANCELLED&lt;br&gt;未提交结果全部丢弃&lt;br&gt;validationIssues / error / trace" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#000000;strokeColor=#000000;fontColor=#FFFFFF;fontSize=10;align=center;verticalAlign=middle;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="360" y="790" width="220" height="100" as="geometry" />
+        </mxCell>
+
+        <mxCell id="sec-control" value="外部控制与安全点 · main.py · run_store.py · graph.py::_handle_control" style="swimlane;whiteSpace=wrap;html=1;startSize=34;rounded=1;arcSize=8;fillColor=#000000;swimlaneFillColor=#FFFFFF;strokeColor=#000000;fontColor=#FFFFFF;verticalAlign=middle;align=left;spacingLeft=14;fontSize=14;fontStyle=1;connectable=0;" vertex="1" parent="1">
+          <mxGeometry x="30" y="1130" width="1320" height="360" as="geometry" />
+        </mxCell>
+
+        <mxCell id="user-control" value="&lt;b&gt;前端用户操作&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;AgentStudio.vue · App.vue&lt;/font&gt;&lt;br&gt;取消运行 / 追加要求 / 手动编辑画布&lt;br&gt;agentApi.ts：cancel / appendInstruction / signalPageChanged" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="1200" width="250" height="110" as="geometry" />
+        </mxCell>
+
+        <mxCell id="control-api" value="&lt;b&gt;FastAPI 控制入口&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;main.py&lt;/font&gt;&lt;br&gt;cancel_agent_run()&lt;br&gt;append_agent_instruction()&lt;br&gt;signal_agent_page_changed()" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="370" y="1200" width="240" height="110" as="geometry" />
+        </mxCell>
+
+        <mxCell id="control-store" value="&lt;b&gt;Redis Stream / 取消标记&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;run_store.py&lt;/font&gt;&lt;br&gt;append_control() → xadd&lt;br&gt;consume_controls() → xrange + xdel&lt;br&gt;kind：amend_instruction / page_changed / cancel&lt;br&gt;request_cancel() / is_cancelled()" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="670" y="1190" width="260" height="130" as="geometry" />
+        </mxCell>
+
+        <mxCell id="safe-point" value="&lt;b&gt;安全点检查&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::_handle_control()&lt;/font&gt;&lt;br&gt;调用位置：select / execute / gate / review / commit / final&lt;br&gt;ChatModelAdapter 在每轮模型与工具调用前检查 cancel_check / interrupt_check&lt;br&gt;优先级：cancel &amp;gt; page_changed &amp;gt; amend_instruction" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="990" y="1190" width="320" height="130" as="geometry" />
+        </mxCell>
+
+        <mxCell id="control-amend" value="&lt;b&gt;amend → replan_tasks&lt;/b&gt;&lt;br&gt;丢弃未提交候选结果&lt;br&gt;保留已通过任务&lt;br&gt;Planner 基于最新要求重排" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="1360" width="250" height="90" as="geometry" />
+        </mxCell>
+
+        <mxCell id="control-cancel" value="&lt;b&gt;cancel → CANCELLED&lt;/b&gt;&lt;br&gt;停止后续模型 / 工具 / 提交&lt;br&gt;数据库页面不变" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="370" y="1360" width="240" height="90" as="geometry" />
+        </mxCell>
+
+        <mxCell id="control-page" value="&lt;b&gt;page_changed → CANCELLED&lt;/b&gt;&lt;br&gt;检测到手动编辑&lt;br&gt;停止旧运行，避免覆盖编辑" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="670" y="1360" width="260" height="90" as="geometry" />
+        </mxCell>
+
+        <mxCell id="sec-component" value="组件 Agent（独立 CodePatch 流程，非 LangGraph）" style="swimlane;whiteSpace=wrap;html=1;startSize=34;rounded=1;arcSize=8;fillColor=#000000;swimlaneFillColor=#FFFFFF;strokeColor=#000000;fontColor=#FFFFFF;verticalAlign=middle;align=left;spacingLeft=14;fontSize=14;fontStyle=1;connectable=0;" vertex="1" parent="1">
+          <mxGeometry x="1380" y="90" width="420" height="1400" as="geometry" />
+        </mxCell>
+
+        <mxCell id="comp-ui" value="&lt;b&gt;ComponentStudio.vue&lt;/b&gt;&lt;br&gt;generateFromAgent()&lt;br&gt;用户编辑 CodePatch 文件&lt;br&gt;componentApi.ts" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1430" y="160" width="320" height="105" as="geometry" />
+        </mxCell>
+
+        <mxCell id="comp-api" value="&lt;b&gt;main.py 组件入口&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;generate_component_patch()&lt;br&gt;validate_component_patch()&lt;br&gt;save_component_patch()&lt;/font&gt;&lt;br&gt;/api/agent/component/generate&lt;br&gt;/api/custom-components/..." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1430" y="320" width="320" height="125" as="geometry" />
+        </mxCell>
+
+        <mxCell id="comp-model" value="&lt;b&gt;组件模型调用&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;ChatModelAdapter.generate_component()&lt;br&gt;FakeAgentModel.generate_component()&lt;/font&gt;&lt;br&gt;submit_component_patch&lt;br&gt;schemas/component.py::CodePatchRequest" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1430" y="500" width="320" height="120" as="geometry" />
+        </mxCell>
+
+        <mxCell id="comp-sandbox" value="&lt;b&gt;CodeSandboxService&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;services/code_sandbox.py&lt;/font&gt;&lt;br&gt;静态安全扫描&lt;br&gt;依赖白名单（仅 vue 与同补丁相对文件）&lt;br&gt;Vue 类型检查 / Vite 构建&lt;br&gt;隔离 iframe 预览（connect-src 'none'）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1430" y="675" width="320" height="145" as="geometry" />
+        </mxCell>
+
+        <mxCell id="comp-store" value="&lt;b&gt;MySQL 组件版本&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;workspace_repository.py&lt;/font&gt;&lt;br&gt;component_versions / component_files&lt;br&gt;保存后进入 live_assets 目录&lt;br&gt;页面 Executor 可通过 list_custom_components 发现" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1430" y="880" width="320" height="135" as="geometry" />
+        </mxCell>
+
+        <mxCell id="comp-note" value="&lt;b&gt;安全边界&lt;/b&gt;&lt;br&gt;页面 Agent 不直接执行源码。它只能复用/组合已发布组件并通过 PagePatch 插入页面。新建自定义组件走独立 CodePatch 流程；页面运行时分始终禁止宿主文件、Shell、任意网络和环境变量访问。" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;dashed=1;fontColor=#000000;fontSize=11;align=left;verticalAlign=middle;spacingLeft=12;spacingRight=12;" vertex="1" parent="1">
+          <mxGeometry x="1430" y="1070" width="320" height="155" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e-start-normalize" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontColor=#000000;" edge="1" parent="1" source="start" target="normalize">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-normalize-context" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontColor=#000000;" edge="1" parent="1" source="normalize" target="context">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-context-assets" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontColor=#000000;" edge="1" parent="1" source="context" target="assets">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-assets-planner" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontColor=#000000;" edge="1" parent="1" source="assets" target="planner">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-planner-validate" value="submit_plan / AgentPlanError" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="planner" target="validate-plan">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-validate-select" value="计划有效" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="validate-plan" target="select">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-select-execute" value="nextAction=execute" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="select" target="executor">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-execute-gate" value="AgentTaskExecution" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="executor" target="gate">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-gate-review" value="Gate 通过" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="gate" target="reviewer">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-review-apply" value="ReviewDecision" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="reviewer" target="apply-review">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-apply-select" value="pass → 已提交到 working_page；revise → 带反馈返工" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="apply-review" target="select">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-gate-select" value="失败且 attempts &amp;lt; maxAttempts" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="gate" target="select">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-apply-replan" value="replan" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="apply-review" target="replan">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-replan-validate" value="剩余任务计划" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="replan" target="validate-plan">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-select-final" value="无剩余任务" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="select" target="final-validation">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-final-await" value="校验通过" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;strokeWidth=2;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="final-validation" target="awaiting">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-await-apply" value="POST /api/agent/runs/{runId}/apply" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;strokeWidth=2;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="awaiting" target="apply-run">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-fail" value="ModelError / MaxAttempts / ReplanLimit" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="apply-review" target="failed">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e-user-api" value="HTTP" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="user-control" target="control-api">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-api-store" value="追加控制消息 / 取消标记" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="control-api" target="control-store">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-store-safe" value="consume_controls()" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="control-store" target="safe-point">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-safe-select" value="安全点" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;startArrow=block;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="safe-point" target="select">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-safe-amend" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontColor=#000000;" edge="1" parent="1" source="safe-point" target="control-amend">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-safe-cancel" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontColor=#000000;" edge="1" parent="1" source="safe-point" target="control-cancel">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-safe-page" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontColor=#000000;" edge="1" parent="1" source="safe-point" target="control-page">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-amend-replan" value="nextAction=replan" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="control-amend" target="replan">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e-comp-ui-api" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontColor=#000000;" edge="1" parent="1" source="comp-ui" target="comp-api">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-comp-api-model" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontColor=#000000;" edge="1" parent="1" source="comp-api" target="comp-model">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-comp-model-sandbox" value="CodePatchRequest" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="comp-model" target="comp-sandbox">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-comp-sandbox-store" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontColor=#000000;" edge="1" parent="1" source="comp-sandbox" target="comp-store">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-comp-store-page" value="list_custom_components / get_component_manifest" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="comp-store" target="executor">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-comp-note-store" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontColor=#000000;" edge="1" parent="1" source="comp-store" target="comp-note">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+
+  <diagram id="agent-data-flow" name="Agent 数据流">
+    <mxGraphModel dx="2200" dy="1500" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1900" pageHeight="1450" math="0" shadow="0">
+      <root>
+        <mxCell id="df0" />
+        <mxCell id="df1" parent="0" />
+
+        <mxCell id="df-title" value="&lt;b&gt;PageForge Agent — 数据流、状态共享与调用关系&lt;/b&gt;&lt;br&gt;纯黑白可编辑图 · 文件 / 函数 / 数据结构均标在节点中" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;fontSize=22;fontColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="30" y="15" width="1200" height="55" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-note" value="&lt;b&gt;状态共享原则&lt;/b&gt;：只有编排器写共享状态；Planner / Executor / Reviewer 只读快照并提交结果。每次状态提交递增 stateVersion，并同步写入 Redis 检查点与 MySQL agent_run_checkpoints。外部控制消息进入 Redis Stream，在安全点由 _handle_control() 消费。最终页面只在用户确认后事务写入 MySQL。" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;dashed=1;align=left;verticalAlign=middle;spacingLeft=12;spacingRight=12;fontSize=11;fontColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="30" y="80" width="1810" height="65" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-sec-fe" value="1. 前端交互 · frontend/src" style="swimlane;whiteSpace=wrap;html=1;startSize=34;rounded=1;arcSize=8;fillColor=#000000;swimlaneFillColor=#FFFFFF;strokeColor=#000000;fontColor=#FFFFFF;verticalAlign=middle;align=left;spacingLeft=14;fontSize=14;fontStyle=1;connectable=0;" vertex="1" parent="1">
+          <mxGeometry x="30" y="175" width="360" height="760" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-app" value="&lt;b&gt;App.vue&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;runAgent()&lt;br&gt;cancelRunningAgent()&lt;br&gt;sendAgentAmendment()&lt;br&gt;confirmAgentPatch()&lt;br&gt;scheduleCloudSave()&lt;/font&gt;&lt;br&gt;stream 事件 → agentTrace&lt;br&gt;确认 → applyAgentRun(runId)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="235" width="300" height="170" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-studio" value="&lt;b&gt;AgentStudio.vue&lt;/b&gt;&lt;br&gt;输入任务描述&lt;br&gt;实时显示 trace / TaskProgress&lt;br&gt;显示 Diff / Reviewer 结论&lt;br&gt;取消 / 追加要求 / 应用 / 放弃" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="450" width="300" height="125" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-agent-api" value="&lt;b&gt;agentApi.ts&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;generateAgentPatchStream()&lt;br&gt;consumeSse()&lt;br&gt;cancelAgentRun()&lt;br&gt;appendAgentInstruction()&lt;br&gt;signalAgentPageChanged()&lt;br&gt;applyAgentRun()&lt;/font&gt;&lt;br&gt;types/agent.ts 契约" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="620" width="300" height="165" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-component-studio" value="&lt;b&gt;ComponentStudio.vue / componentApi.ts&lt;/b&gt;&lt;br&gt;输入组件描述&lt;br&gt;查看并编辑 CodePatch 文件&lt;br&gt;触发校验、构建、预览、保存" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="820" width="300" height="95" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-sec-api" value="2. FastAPI 入口 · backend/app/main.py" style="swimlane;whiteSpace=wrap;html=1;startSize=34;rounded=1;arcSize=8;fillColor=#000000;swimlaneFillColor=#FFFFFF;strokeColor=#000000;fontColor=#FFFFFF;verticalAlign=middle;align=left;spacingLeft=14;fontSize=14;fontStyle=1;connectable=0;" vertex="1" parent="1">
+          <mxGeometry x="420" y="175" width="400" height="760" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-api-generate" value="&lt;b&gt;Agent 生成入口&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;generate_agent_patch()&lt;br&gt;stream_agent_patch()&lt;/font&gt;&lt;br&gt;/api/agent/generate&lt;br&gt;/api/agent/generate/stream&lt;br&gt;_prepare_agent_run()：幂等键 / runId&lt;br&gt;_persist_agent_result()：MySQL + Redis + Memory" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="450" y="235" width="340" height="150" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-api-control" value="&lt;b&gt;运行控制入口&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;cancel_agent_run()&lt;br&gt;append_agent_instruction()&lt;br&gt;signal_agent_page_changed()&lt;br&gt;resume_agent_run()&lt;/font&gt;&lt;br&gt;/api/agent/runs/{runId}/cancel|instructions|page-changed|resume" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="450" y="425" width="340" height="145" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-api-apply" value="&lt;b&gt;事务应用入口&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;apply_agent_run(runId)&lt;/font&gt;&lt;br&gt;POST /api/agent/runs/{runId}/apply&lt;br&gt;加载 request.page + result.patches&lt;br&gt;逐 Patch apply → 检查 baseRevision&lt;br&gt;save_page_if_revision() → pages / page_versions" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="450" y="610" width="340" height="150" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-api-component" value="&lt;b&gt;组件与 CodePatch 入口&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;generate_component_patch()&lt;br&gt;validate_component_patch()&lt;br&gt;save_component_patch()&lt;/font&gt;&lt;br&gt;CodeSandboxService 校验后才写组件版本" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="450" y="800" width="340" height="100" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-sec-runtime" value="3. Agent 编排、角色模型与校验 · backend/app/agent" style="swimlane;whiteSpace=wrap;html=1;startSize=34;rounded=1;arcSize=8;fillColor=#000000;swimlaneFillColor=#FFFFFF;strokeColor=#000000;fontColor=#FFFFFF;verticalAlign=middle;align=left;spacingLeft=14;fontSize=14;fontStyle=1;connectable=0;" vertex="1" parent="1">
+          <mxGeometry x="860" y="175" width="520" height="930" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-service" value="&lt;b&gt;AgentRunService&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::AgentRunService.run()&lt;br&gt;graph.py::AgentRunService.stream()&lt;/font&gt;&lt;br&gt;build_agent_graph(model, memory_provider)&lt;br&gt;运行中参数：runId / cancel_check / control_provider / checkpoint_hook" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="890" y="235" width="460" height="115" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-session" value="&lt;b&gt;AgentGraphState / AgentRunCheckpoint&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;schemas/agent.py&lt;/font&gt;&lt;br&gt;stateVersion · originalPage · workingPage · baseRevision&lt;br&gt;plan(tasks) · taskProgress · currentExecution/currentReview&lt;br&gt;acceptedPatches · reviews · replanCount · trace · error&lt;br&gt;每次节点提交 stateVersion += 1；最新检查点覆盖保存" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#000000;strokeColor=#000000;strokeWidth=2;fontColor=#FFFFFF;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="890" y="380" width="460" height="135" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-planner" value="&lt;b&gt;Planner 角色&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::plan_tasks / replan_tasks&lt;br&gt;ChatModelAdapter.plan()&lt;/font&gt;&lt;br&gt;输入：AgentContext（original/working + memories + assets）&lt;br&gt;工具：search_components / manifest / preset / style / tokens&lt;br&gt;输出：AgentPlan { tasks[], finalAcceptanceCriteria }&lt;br&gt;只读，不能修改 workingPage" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="890" y="545" width="460" height="135" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-executor" value="&lt;b&gt;Executor 角色&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::execute_task&lt;br&gt;ChatModelAdapter.execute_task()&lt;br&gt;tools.py::run_agent_tool()&lt;/font&gt;&lt;br&gt;输入：单个 TaskSpec + workingPage + feedback/previousIssues&lt;br&gt;工具：get_page_summary / get_node_subtree / get_page_behaviors&lt;br&gt;get_page_source_view / get_current_diff / validate_page_patch&lt;br&gt;输出：AgentTaskExecution { patch, summary, status }" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="890" y="710" width="460" height="145" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-reviewer" value="&lt;b&gt;Reviewer 角色&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;graph.py::review_task / apply_review_decision&lt;br&gt;ChatModelAdapter.review_task()&lt;/font&gt;&lt;br&gt;输入：TaskSpec + CandidatePage + Diff + validationIssues&lt;br&gt;输出：AgentReviewDecision { pass | revise | replan | fail }&lt;br&gt;只读，不能直接写工作副本或数据库" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="890" y="885" width="460" height="125" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-validator" value="&lt;b&gt;确定性校验层（不是 LLM）&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;PagePatchApplier.apply() / diff()&lt;br&gt;PageValidator.validate()&lt;br&gt;page_revision()&lt;/font&gt;&lt;br&gt;Revision、Patch Schema、整页语义、Diff、过期结果拒绝" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="890" y="1040" width="460" height="105" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-sec-store" value="4. 存储、控制平面与记忆" style="swimlane;whiteSpace=wrap;html=1;startSize=34;rounded=1;arcSize=8;fillColor=#000000;swimlaneFillColor=#FFFFFF;strokeColor=#000000;fontColor=#FFFFFF;verticalAlign=middle;align=left;spacingLeft=14;fontSize=14;fontStyle=1;connectable=0;" vertex="1" parent="1">
+          <mxGeometry x="1420" y="175" width="420" height="930" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-redis" value="&lt;b&gt;Redis · run_store.py&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;RedisRunStateStore / MemoryRunStateStore&lt;/font&gt;&lt;br&gt;run:status / result&lt;br&gt;events:{runId}：SSE 重放&lt;br&gt;checkpoint:{runId}：最新会话状态快照&lt;br&gt;controls:{runId}：XADD Stream 控制收件箱&lt;br&gt;cancel:{runId}：快速取消标记&lt;br&gt;idempotency:{key}：请求幂等" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1450" y="235" width="360" height="165" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-mysql" value="&lt;b&gt;MySQL · SQLAlchemy&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;backend/app/database.py&lt;br&gt;workspace_repository.py&lt;/font&gt;&lt;br&gt;pages · page_versions&lt;br&gt;agent_runs (request / result / status)&lt;br&gt;agent_run_checkpoints (version / state)&lt;br&gt;memories · component_versions · component_files&lt;br&gt;最终页面只由 /apply 在确认后提交" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=2;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1450" y="450" width="360" height="170" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-memory" value="&lt;b&gt;MemoryService&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;memory_service.py&lt;/font&gt;&lt;br&gt;search(projectId, instruction) → 最多 8 条注入 Planner&lt;br&gt;record_agent_result()：仅 awaiting_confirmation 记录&lt;br&gt;去重 / 压缩 / 过期清理" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1450" y="675" width="360" height="125" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-eval" value="&lt;b&gt;评测与回归&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Consolas&quot;&gt;agent/evaluation.py&lt;br&gt;agent/fault_evaluation.py&lt;/font&gt;&lt;br&gt;38 条黄金用例 + 10 条 Patch 故障注入&lt;br&gt;AgentRunService(FakeAgentModel()) 离线基线" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=10;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1450" y="850" width="360" height="120" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-state-flow" value="&lt;b&gt;一次状态提交&lt;/b&gt;&lt;br&gt;1. Agent 读取 stateVersion=N 的快照&lt;br&gt;2. 返回结果 + basedOnVersion=N&lt;br&gt;3. 编排器校验控制消息与版本&lt;br&gt;4. 合并增量，stateVersion=N+1&lt;br&gt;5. checkpoint_hook 保存 Redis + MySQL&lt;br&gt;6. SSE 发送 trace，调度下一角色" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;dashed=1;fontColor=#000000;fontSize=10;align=left;verticalAlign=middle;spacingLeft=12;" vertex="1" parent="1">
+          <mxGeometry x="1450" y="1010" width="360" height="135" as="geometry" />
+        </mxCell>
+
+        <mxCell id="df-e-app-api" value="generateAgentPatchStream / controls / apply" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;startArrow=block;endArrow=block;strokeColor=#000000;strokeWidth=2;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-app" target="df-agent-api">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-studio-app" value="emit run / amend / cancel / confirm" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-studio" target="df-app">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-api-gen" value="POST generate/stream" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;strokeWidth=2;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-agent-api" target="df-api-generate">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-api-control" value="cancel / instructions / page-changed" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-agent-api" target="df-api-control">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-api-apply" value="POST /apply" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;strokeWidth=2;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-agent-api" target="df-api-apply">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-component-api" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontColor=#000000;" edge="1" parent="1" source="df-component-studio" target="df-api-component">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-gen-service" value="AgentRunService.run/stream(+ hooks)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;strokeWidth=2;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-api-generate" target="df-service">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-control-redis" value="append_control / request_cancel" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-api-control" target="df-redis">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-api-checkpoint" value="_checkpoint_hook / persist result" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;startArrow=block;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-api-generate" target="df-mysql">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-service-state" value="节点提交 state" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;strokeWidth=2;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-service" target="df-session">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-state-planner" value="context 快照" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-session" target="df-planner">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-state-executor" value="task + workingPage" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-session" target="df-executor">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-state-reviewer" value="candidate + diff" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-session" target="df-reviewer">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-planner-service" value="AgentPlan → 写入 plan/taskProgress" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;startArrow=block;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-planner" target="df-service">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-executor-validator" value="PagePatch" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;strokeWidth=2;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-executor" target="df-validator">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-validator-service" value="PatchApplyResult / issues / diff" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;startArrow=block;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-validator" target="df-service">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-validator-reviewer" value="Gate result" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-validator" target="df-reviewer">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-reviewer-service" value="AgentReviewDecision" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;startArrow=block;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-reviewer" target="df-service">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-service-redis" value="cancel_check() / consume_controls()" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-service" target="df-redis">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-service-checkpoint" value="checkpoint_hook：每次提交后保存" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;strokeWidth=2;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-service" target="df-mysql">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-control-service" value="下一次安全点读取" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;startArrow=block;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-redis" target="df-service">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-apply-validator" value="顺序应用 result.patches" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;strokeWidth=2;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-api-apply" target="df-validator">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-apply-mysql" value="save_page_if_revision() 事务" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;strokeWidth=2;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-api-apply" target="df-mysql">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-memory-mysql" value="search / remember / compress" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;startArrow=block;endArrow=block;strokeColor=#000000;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-memory" target="df-mysql">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-memory-service" value="memories → Planner" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-memory" target="df-planner">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-eval-service" value="离线运行与指标" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-eval" target="df-service">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-redis-mysql" value="检查点双写，Redis 负责实时唤醒" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;startArrow=block;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-redis" target="df-mysql">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="df-e-stateflow-session" value="定义" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;strokeColor=#000000;dashed=1;fontSize=9;labelBackgroundColor=#FFFFFF;fontColor=#000000;" edge="1" parent="1" source="df-state-flow" target="df-session">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

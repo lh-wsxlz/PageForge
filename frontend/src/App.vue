@@ -11,9 +11,11 @@ import {
 import samplePageJson from "@contracts/examples/welcome-page.json";
 
 import {
-  applyPagePatch,
+  applyAgentRun,
+  appendAgentInstruction,
   cancelAgentRun,
   generateAgentPatchStream,
+  signalAgentPageChanged,
 } from "@/agent/agentApi";
 import AgentStudio from "@/components/AgentStudio.vue";
 import ComponentStudio from "@/components/ComponentStudio.vue";
@@ -52,10 +54,7 @@ import {
   upsertDesignToken,
 } from "@/registry/designTokens";
 import { usePageRuntime } from "@/runtime/usePageRuntime";
-import type {
-  AgentRunResult,
-  AgentTraceStep,
-} from "@/types/agent";
+import type { AgentRunResult } from "@/types/agent";
 import type { CustomComponentManifest } from "@/types/component";
 import type {
   ComponentManifest,
@@ -108,6 +107,7 @@ const {
   restoreSnapshot,
   selectNode,
   applyExternalPage,
+  repairPageBehaviors,
 } = pageEditor;
 
 const pageRuntime = usePageRuntime(page);
@@ -139,8 +139,8 @@ const agentBusy = ref(false);
 const agentResult = ref<AgentRunResult | null>(null);
 const agentError = ref("");
 const agentNotice = ref("");
-const agentTrace = ref<AgentTraceStep[]>([]);
 const agentRunId = ref<string | null>(null);
+const agentApplyingPage = ref(false);
 const serverVersions = ref<PageVersionItem[]>([]);
 const serverVersionsLoading = ref(false);
 const exportBusy = ref(false);
@@ -591,9 +591,25 @@ function scheduleCloudSave(): void {
   }
   cloudSaveTimer = window.setTimeout(() => {
     cloudSaveTimer = undefined;
-    void savePageToServer(page.value, "自动保存").catch(() => {
-      // Browser storage remains available as the offline fallback.
-    });
+    void (async () => {
+      try {
+        const saved = await savePageToServer(page.value, "自动保存");
+        if (
+          agentBusy.value &&
+          !agentApplyingPage.value &&
+          agentRunId.value
+        ) {
+          await signalAgentPageChanged(
+            agentRunId.value,
+            saved.revision,
+          );
+          agentNotice.value =
+            "检测到手动编辑，已通知 Agent 停止当前修改。";
+        }
+      } catch {
+        // Browser storage remains available as the offline fallback.
+      }
+    })();
   }, 600);
 }
 
@@ -734,9 +750,19 @@ async function runAgent(instruction: string): Promise<void> {
   agentError.value = "";
   agentNotice.value = "";
   agentResult.value = null;
-  agentTrace.value = [];
   agentRunId.value = null;
   try {
+    const removedReferences = repairPageBehaviors();
+    if (removedReferences > 0) {
+      agentNotice.value = `已自动清理 ${removedReferences} 条指向不存在节点的绑定或事件。`;
+    }
+    if (cloudSaveTimer !== undefined) {
+      window.clearTimeout(cloudSaveTimer);
+      cloudSaveTimer = undefined;
+    }
+    if (workspaceReady) {
+      await savePageToServer(page.value, "Agent 生成前保存");
+    }
     agentResult.value = await generateAgentPatchStream(
       page.value,
       instruction,
@@ -745,11 +771,10 @@ async function runAgent(instruction: string): Promise<void> {
         if (event.event === "run") {
           agentRunId.value = event.data.runId;
         } else if (event.event === "trace") {
-          agentTrace.value = [...agentTrace.value, event.data];
+          console.info("[PageForge Agent]", event.data);
         }
       },
     );
-    agentTrace.value = agentResult.value.trace;
     agentRunId.value = agentResult.value.runId ?? agentRunId.value;
   } catch (error) {
     agentError.value =
@@ -772,16 +797,37 @@ async function cancelRunningAgent(): Promise<void> {
   }
 }
 
+async function sendAgentAmendment(instruction: string): Promise<void> {
+  if (!agentRunId.value) {
+    return;
+  }
+  try {
+    const result = await appendAgentInstruction(
+      agentRunId.value,
+      instruction,
+    );
+    agentNotice.value = result.message;
+  } catch (error) {
+    agentError.value =
+      error instanceof Error ? error.message : "追加 Agent 要求失败。";
+  }
+}
+
 async function confirmAgentPatch(): Promise<void> {
   const result = agentResult.value;
-  if (!result?.patch) {
+  if (
+    !result ||
+    result.status !== "awaiting_confirmation" ||
+    !agentRunId.value
+  ) {
     return;
   }
 
   agentBusy.value = true;
+  agentApplyingPage.value = true;
   agentError.value = "";
   try {
-    const applied = await applyPagePatch(page.value, result.patch);
+    const applied = await applyAgentRun(agentRunId.value);
     if (!applied.applied || !applied.page) {
       agentError.value =
         applied.issues.map((issue) => issue.message).join("；") ||
@@ -790,12 +836,17 @@ async function confirmAgentPatch(): Promise<void> {
     }
 
     const addedNodeId = applied.diff?.addedNodes[0]?.id;
+    const summary =
+      result.plan?.summary ??
+      result.patch?.summary ??
+      "Agent 页面修改";
+    agentRunId.value = null;
     applyExternalPage(
       applied.page,
-      `Agent：${result.patch.summary}`,
+      `Agent：${summary}`,
       addedNodeId,
     );
-    agentNotice.value = `已应用：${result.patch.summary}`;
+    agentNotice.value = `已应用：${summary}`;
     agentResult.value = null;
     agentError.value = "";
   } catch (error) {
@@ -803,6 +854,7 @@ async function confirmAgentPatch(): Promise<void> {
       error instanceof Error ? error.message : "应用 Agent 修改失败。";
   } finally {
     agentBusy.value = false;
+    agentApplyingPage.value = false;
   }
 }
 
@@ -810,7 +862,6 @@ function discardAgentPatch(): void {
   agentResult.value = null;
   agentError.value = "";
   agentNotice.value = "";
-  agentTrace.value = [];
 }
 
 function handleRuntimeEvent(
@@ -1332,13 +1383,13 @@ watch(page, scheduleCloudSave, { deep: true });
           :open="agentOpen"
           :busy="agentBusy"
           :result="agentResult"
-          :trace="agentTrace"
           :error="agentError"
           :notice="agentNotice"
           :selected-label="selectedAgentLabel"
           :can-cancel="Boolean(agentRunId)"
           @toggle="toggleAgent"
           @run="runAgent"
+          @amend="sendAgentAmendment"
           @cancel="cancelRunningAgent"
           @confirm="confirmAgentPatch"
           @discard="discardAgentPatch"

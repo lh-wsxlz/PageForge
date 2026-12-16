@@ -5,6 +5,7 @@ from typing import Any
 from sqlalchemy import delete, select
 
 from app.database import (
+    AgentCheckpointRecord,
     AgentRunRecord,
     ComponentFileRecord,
     ComponentVersionRecord,
@@ -138,6 +139,44 @@ class WorkspaceRepository:
                 revision=revision,
                 version=version,
                 created_version=created_version,
+            )
+
+    def save_page_if_revision(
+        self,
+        page: PageDocument,
+        expected_revision: str,
+        label: str,
+    ) -> PageSaveResult | None:
+        revision = page_revision(page)
+        page_data = _dump_page(page)
+        with self._database.sessions() as session:
+            record = session.scalar(
+                select(PageRecord)
+                .where(PageRecord.id == page.id)
+                .with_for_update()
+            )
+            if record is None or record.revision != expected_revision:
+                return None
+            version = record.version + 1
+            record.name = page.name
+            record.revision = revision
+            record.version = version
+            record.document = page_data
+            session.add(
+                PageVersionRecord(
+                    page_id=page.id,
+                    version=version,
+                    revision=revision,
+                    document=page_data,
+                    label=label,
+                )
+            )
+            session.commit()
+            return PageSaveResult(
+                page_id=page.id,
+                revision=revision,
+                version=version,
+                created_version=True,
             )
 
     def list_versions(
@@ -448,6 +487,45 @@ class WorkspaceRepository:
                 record.result = result
                 record.error = error
             session.commit()
+
+    def save_run_checkpoint(
+        self,
+        run_id: str,
+        version: int,
+        status: str,
+        state: dict[str, Any],
+    ) -> None:
+        with self._database.sessions() as session:
+            record = session.get(AgentCheckpointRecord, run_id)
+            if record is None:
+                record = AgentCheckpointRecord(
+                    run_id=run_id,
+                    version=version,
+                    status=status,
+                    state=state,
+                )
+                session.add(record)
+            else:
+                record.version = version
+                record.status = status
+                record.state = state
+            session.commit()
+
+    def get_run_checkpoint(
+        self,
+        run_id: str,
+    ) -> dict[str, Any] | None:
+        with self._database.sessions() as session:
+            record = session.get(AgentCheckpointRecord, run_id)
+            if record is None:
+                return None
+            return {
+                "run_id": record.run_id,
+                "version": record.version,
+                "status": record.status,
+                "state": record.state,
+                "updated_at": record.updated_at.isoformat(),
+            }
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._database.sessions() as session:

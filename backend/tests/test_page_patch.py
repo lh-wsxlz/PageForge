@@ -106,6 +106,24 @@ def test_insert_bind_event_and_diff_using_temp_id() -> None:
     assert len(_flatten(page.root)) + 1 == len(_flatten(result.page.root))
 
 
+def test_remove_node_prunes_bindings_and_events_for_its_subtree() -> None:
+    page = load_page()
+    patch = make_patch(
+        page,
+        [{"op": "removeNode", "nodeId": "search_row"}],
+    )
+
+    result = PagePatchApplier().apply(page, patch)
+
+    assert result.applied
+    assert result.page is not None
+    assert "search_input.value" not in result.page.behaviors.bindings
+    assert "search_button.disabled" not in result.page.behaviors.bindings
+    assert "search_input.change" not in result.page.behaviors.events
+    assert "search_button.click" not in result.page.behaviors.events
+    assert "orders_table.data" in result.page.behaviors.bindings
+
+
 def test_semantic_validation_failure_does_not_return_partial_page() -> None:
     page = load_page()
     patch = make_patch(

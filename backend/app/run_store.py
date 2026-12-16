@@ -16,6 +16,25 @@ class RunStateStore(Protocol):
 
     def get_state(self, run_id: str) -> dict[str, Any] | None: ...
 
+    def save_checkpoint(
+        self,
+        run_id: str,
+        checkpoint: dict[str, Any],
+    ) -> None: ...
+
+    def get_checkpoint(self, run_id: str) -> dict[str, Any] | None: ...
+
+    def append_control(
+        self,
+        run_id: str,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+    ) -> str: ...
+
+    def consume_controls(self, run_id: str) -> list[dict[str, Any]]: ...
+
+    def has_controls(self, run_id: str) -> bool: ...
+
     def append_event(
         self,
         run_id: str,
@@ -41,6 +60,8 @@ class RunStateStore(Protocol):
 class MemoryRunStateStore:
     def __init__(self) -> None:
         self._states: dict[str, dict[str, Any]] = {}
+        self._checkpoints: dict[str, dict[str, Any]] = {}
+        self._controls: dict[str, list[dict[str, Any]]] = {}
         self._events: dict[str, list[dict[str, Any]]] = {}
         self._idempotency: dict[str, str] = {}
         self._cancelled: set[str] = set()
@@ -62,6 +83,43 @@ class MemoryRunStateStore:
         with self._lock:
             state = self._states.get(run_id)
             return dict(state) if state is not None else None
+
+    def save_checkpoint(
+        self,
+        run_id: str,
+        checkpoint: dict[str, Any],
+    ) -> None:
+        with self._lock:
+            self._checkpoints[run_id] = dict(checkpoint)
+
+    def get_checkpoint(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            checkpoint = self._checkpoints.get(run_id)
+            return dict(checkpoint) if checkpoint is not None else None
+
+    def append_control(
+        self,
+        run_id: str,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+    ) -> str:
+        with self._lock:
+            items = self._controls.setdefault(run_id, [])
+            message = {
+                "id": str(len(items) + 1),
+                "kind": kind,
+                "payload": dict(payload or {}),
+            }
+            items.append(message)
+            return message["id"]
+
+    def consume_controls(self, run_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._controls.pop(run_id, []))
+
+    def has_controls(self, run_id: str) -> bool:
+        with self._lock:
+            return bool(self._controls.get(run_id))
 
     def append_event(
         self,
@@ -131,6 +189,69 @@ class RedisRunStateStore:
     def get_state(self, run_id: str) -> dict[str, Any] | None:
         raw = self._client.get(self._key("run", run_id))
         return json.loads(raw) if raw else None
+
+    def save_checkpoint(
+        self,
+        run_id: str,
+        checkpoint: dict[str, Any],
+    ) -> None:
+        self._client.set(
+            self._key("checkpoint", run_id),
+            json.dumps(checkpoint, ensure_ascii=False),
+            ex=self._ttl,
+        )
+
+    def get_checkpoint(self, run_id: str) -> dict[str, Any] | None:
+        raw = self._client.get(self._key("checkpoint", run_id))
+        return json.loads(raw) if raw else None
+
+    def append_control(
+        self,
+        run_id: str,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+    ) -> str:
+        key = self._key("controls", run_id)
+        message_id = self._client.xadd(
+            key,
+            {
+                "kind": kind,
+                "payload": json.dumps(
+                    payload or {},
+                    ensure_ascii=False,
+                ),
+            },
+            maxlen=100,
+            approximate=True,
+        )
+        self._client.expire(key, self._ttl)
+        return str(message_id)
+
+    def consume_controls(self, run_id: str) -> list[dict[str, Any]]:
+        key = self._key("controls", run_id)
+        entries = self._client.xrange(key)
+        if not entries:
+            return []
+        controls: list[dict[str, Any]] = []
+        pipe = self._client.pipeline()
+        for message_id, fields in entries:
+            try:
+                payload = json.loads(fields.get("payload", "{}"))
+            except (TypeError, ValueError):
+                payload = {}
+            controls.append(
+                {
+                    "id": str(message_id),
+                    "kind": fields.get("kind", ""),
+                    "payload": payload if isinstance(payload, dict) else {},
+                }
+            )
+            pipe.xdel(key, message_id)
+        pipe.execute()
+        return controls
+
+    def has_controls(self, run_id: str) -> bool:
+        return bool(self._client.xlen(self._key("controls", run_id)))
 
     def append_event(
         self,

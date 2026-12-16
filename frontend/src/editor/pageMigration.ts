@@ -7,6 +7,7 @@ import type {
   SpacingEdges,
   StructuredStyle,
 } from "@/types/page";
+import { pruneDanglingBehaviors } from "./pageOperations";
 
 interface LegacyNode {
   id: string;
@@ -201,7 +202,9 @@ export function migratePageDocument(raw: unknown): PageDocument {
     candidate.root &&
     "componentId" in candidate.root
   ) {
-    return clone(candidate as unknown as PageDocument);
+    const page = clone(candidate as unknown as PageDocument);
+    pruneDanglingBehaviors(page);
+    return page;
   }
   if (
     candidate.schemaVersion !== 1 ||
@@ -211,7 +214,7 @@ export function migratePageDocument(raw: unknown): PageDocument {
     throw new Error("Unsupported page schema version.");
   }
 
-  return {
+  const page: PageDocument = {
     schemaVersion: 2,
     id: String(candidate.id ?? "page_migrated"),
     name: String(candidate.name ?? "迁移页面"),
@@ -222,4 +225,6 @@ export function migratePageDocument(raw: unknown): PageDocument {
       candidate.behaviors ?? { bindings: {}, events: {} },
     ),
   };
+  pruneDanglingBehaviors(page);
+  return page;
 }

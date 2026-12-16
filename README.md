@@ -4,7 +4,7 @@ PageForge Agent 是一个面向 Vue 3 的 AI 原生页面生成工作台。Agent
 
 ## 当前进度
 
-M0–M6 已经完成。M7 多 Agent 视觉评审保留为可选实验，当前没有出现必须拆成独立子图的度量依据，因此不启用。当前版本已经形成从页面编辑、Agent 生成、持久化、代码导出、自定义组件到记忆和评测的完整闭环：
+M0–M6 已经完成，并已加入 Planner、Executor、Reviewer 三个 Agent 角色的顺序协作。三个角色共享由编排器维护的版本化会话状态；页面写入仍保持单写入者，不并行修改同一页面。当前版本已经形成从页面编辑、Agent 生成、持久化、代码导出、自定义组件到记忆和评测的完整闭环：
 
 - Vue 3 组件注册表与递归页面渲染器。
 - 组件定义、组件预设与页面实例分离，使用稳定 ID 和版本引用。
@@ -13,13 +13,15 @@ M0–M6 已经完成。M7 多 Agent 视觉评审保留为可选实验，当前�
 - 右侧常用样式检查器和画布尺寸拖拽。
 - Schema v1 本地页面自动迁移到 v2。
 - `PagePatch` v1、页面 Revision、确定性应用器和结构化 Diff。
-- 单 LangGraph 工作流、`AgentModel` 接口、确定性 `FakeAgentModel` 与真实模型适配器。
-- 组件/预设检索、页面上下文、规划和最多两次自动修复。
-- OpenAI 兼容模型的 Function Calling 工具循环，可检索组件、预设和样式，并预校验 Patch。
+- LangGraph 多角色工作流：Planner 拆解任务，Executor 逐项调用工具和提交 Patch，Reviewer 审查结果，确定性 Gate 校验结构与 Patch。
+- `AgentModel` 接口、确定性 `FakeAgentModel` 与真实模型适配器；每个任务支持带问题返工和最多两次重规划。
+- 版本化会话状态、Redis 实时检查点、MySQL 持久化检查点、控制收件箱和取消检查。
+- OpenAI 兼容模型的 Function Calling 工具循环；组件、预设、Token、样式规则和当前页面会先一次性预装，模型只在信息缺失时按需调用读取工具，Patch 统一交给确定性 Gate 校验。
 - 画布内 Agent 指令台、结构化 Diff、Graph 轨迹和人工确认应用。
-- Agent 执行过程的 SSE 实时推送，生成期间可查看每个 Graph 节点进度。
+- Agent 执行过程的 SSE 实时推送，生成期间可查看每个 Graph 节点进度、任务尝试和 Reviewer 结论。
+- 用户可在运行中取消、追加要求，手动编辑画布会在下一个安全点停止旧运行，避免覆盖编辑。
 - SQLAlchemy 数据模型与仓储，支持页面版本、回滚、组件版本、预设、Design Token、运行记录和记忆。
-- Redis 运行状态接口，支持运行查询、事件回放、幂等、取消和中断恢复；未配置 Redis 时使用内存实现。
+- Redis 运行状态接口，支持运行查询、事件回放、实时检查点、控制消息、幂等、取消和中断恢复；未配置 Redis 时使用内存实现。
 - Design Token 管理面板，颜色与边框样式可通过 `var(--pf-...)` 引用全局变量。
 - 自定义组件工坊：Agent 生成或手动编辑受控 `CodePatch`，经过安全扫描、Vue 类型检查和 Vite 构建后保存版本。
 - 隔离 iframe 预览，使用无同源权限和 CSP `connect-src 'none'` 阻止访问宿主数据与外部网络。
@@ -43,9 +45,15 @@ M0–M6 已经完成。M7 多 Agent 视觉评审保留为可选实验，当前�
 - `search_component_presets`：检索组件预设。
 - `get_component_preset`：展开预设属性和样式。
 - `get_style_catalog`：读取结构化样式 Schema、阴影和动画枚举。
-- `validate_page_patch`：在提交前校验 Patch 和整页语义。
+- `get_design_tokens`：读取项目 Design Token 和 CSS 变量引用。
+- `list_custom_components`：查看当前可用的自定义组件。
+- `get_page_summary`：读取当前工作页面的版本、节点数量、状态键和组件使用情况。
+- `get_node_subtree`：按深度读取当前工作页面中的节点子树。
+- `get_page_behaviors`：读取页面数据绑定和事件动作。
+- `get_page_source_view`：读取当前结构化 Page IR。
+- `get_current_diff`：读取本次运行累计修改。
 
-模型不能直接访问宿主文件系统、Shell、任意源码执行或密钥。源码组件只能通过 M5 的受控 `CodePatch` 与隔离沙箱进入项目。
+Planner 和 Executor 默认直接使用已预装的真实资产与完整当前页面，避免重复检索；它们仍保留组件检索、页面读取和 Diff 等按需读取工具。`validate_page_patch` 只保留为兼容能力，不再暴露给正常任务循环，因为 Executor 提交后确定性 Gate 会立即执行同样的 Patch 和整页语义校验。Reviewer 没有写入工具，只提交 `pass | revise | replan | fail` 决策。模型不能直接访问宿主文件系统、Shell、任意源码执行或密钥。源码组件只能通过 M5 的受控 `CodePatch` 与隔离沙箱进入项目。
 
 组件资产接口：
 
@@ -55,8 +63,8 @@ M0–M6 已经完成。M7 多 Agent 视觉评审保留为可选实验，当前�
 - `GET /api/component-presets/{presetId}`：获取单个组件预设。
 - `POST /api/pages/revision`：计算页面 Revision。
 - `POST /api/page-patches/apply`：在页面副本上校验并应用 Patch，返回新页面和 Diff。
-- `POST /api/agent/generate`：运行单 LangGraph，返回待确认的 Patch、Diff、执行轨迹和修复次数。
-- `POST /api/agent/generate/stream`：使用 SSE 逐节点返回执行轨迹，最后返回完整 Agent 结果。
+- `POST /api/agent/generate`：运行多角色 LangGraph，返回待确认的任务计划、Patch 列表、Diff、任务进度、Reviewer 结论、执行轨迹和逐次模型调用的 Token 用量。
+- `POST /api/agent/generate/stream`：使用 SSE 逐节点返回 Planner、Validator、Executor、Reviewer 和协调器轨迹，最后返回完整 Agent 结果。
 
 页面应用、手动编辑和 Agent 应用都会写入 SQLAlchemy 仓储；每次 Revision 变化生成页面版本，用户可以在版本面板恢复云端历史或本地快照。
 
@@ -67,7 +75,11 @@ M0–M6 已经完成。M7 多 Agent 视觉评审保留为可选实验，当前�
 - `GET /api/pages/{pageId}/versions`、`POST /api/pages/{pageId}/rollback`：查询与回滚页面版本。
 - `POST /api/assets/presets/sync`、`POST /api/assets/tokens/sync`：同步浏览器资产到后端。
 - `GET /api/agent/runs/{runId}`、`GET /api/agent/runs/{runId}/events`：查看运行和 SSE 事件。
+- `GET /api/agent/runs/{runId}/checkpoint`：读取当前运行的最新版本化检查点。
 - `POST /api/agent/runs/{runId}/cancel`、`POST /api/agent/runs/{runId}/resume`：取消或恢复运行。
+- `POST /api/agent/runs/{runId}/instructions`：向运行中的控制收件箱追加要求，在当前任务的安全点触发重规划。
+- `POST /api/agent/runs/{runId}/page-changed`：通知 Agent 画布已被手动修改，停止旧运行并丢弃未提交结果。
+- `POST /api/agent/runs/{runId}/apply`：检查页面 Revision 后，按顺序事务应用所有已通过的 Patch。
 - `POST /api/export`：下载可独立构建的 Vue 3 工程 ZIP。
 - `GET/POST/DELETE /api/custom-components...`：自定义组件版本、CodePatch 校验和删除。
 - `POST /api/agent/component/generate`：生成待确认的组件 CodePatch。
@@ -125,6 +137,8 @@ OPENAI_MODEL=deepseek-v4.1-flash
 ```
 
 也可以使用 `AGENT_MODEL_API_KEY`、`AGENT_MODEL_BASE_URL`、`AGENT_MODEL_NAME` 覆盖对应配置。修改配置后需要重启后端。`GET /api/health` 会返回当前模型名称；需要强制离线演示时设置 `AGENT_MODEL_PROVIDER=fake`。
+
+为避免复杂页面或校验返工无限消耗额度，真实模型默认限制单次 Agent 运行最多 24 次模型调用、80,000 Token（以服务端返回的 `usage` 为准）。可通过 `AGENT_MODEL_MAX_CALLS_PER_RUN` 和 `AGENT_MODEL_MAX_TOTAL_TOKENS_PER_RUN` 调整；设为 `0` 可关闭对应限制。系统中的组件清单、预设、设计 Token、样式规则和当前页面会一次性预装到模型上下文，执行 Agent 不再重复探索这些信息，提交后的 Patch 也统一由确定性 Gate 校验。
 
 ### MySQL 与 Redis
 

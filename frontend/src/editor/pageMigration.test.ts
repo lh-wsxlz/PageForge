@@ -59,4 +59,48 @@ describe("page schema migration", () => {
       "Unsupported page schema version",
     );
   });
+
+  it("repairs dangling behavior references in schema v2 pages", () => {
+    const page = migratePageDocument({
+      schemaVersion: 2,
+      id: "page_dirty",
+      name: "含悬空引用",
+      target: "vue3",
+      state: {},
+      root: {
+        id: "root",
+        componentId: "layout.page",
+        componentVersion: "1.0.0",
+        props: {},
+        style: {},
+        children: [
+          {
+            id: "kept",
+            componentId: "content.text",
+            componentVersion: "1.0.0",
+            props: { text: "保留" },
+            style: {},
+            children: [],
+          },
+        ],
+      },
+      behaviors: {
+        bindings: {
+          "search_input.value": "$state.query",
+          "kept.text": "$state.title",
+        },
+        events: {
+          "search_input.change": [],
+          "kept.click": [],
+        },
+      },
+    });
+
+    expect(page.behaviors.bindings).toEqual({
+      "kept.text": "$state.title",
+    });
+    expect(page.behaviors.events).toEqual({
+      "kept.click": [],
+    });
+  });
 });

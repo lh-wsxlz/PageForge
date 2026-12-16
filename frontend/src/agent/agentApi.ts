@@ -171,6 +171,33 @@ export async function cancelAgentRun(
   };
 }
 
+export async function appendAgentInstruction(
+  runId: string,
+  instruction: string,
+): Promise<{ runId: string; status: string; message: string }> {
+  return postJson(
+    `/api/agent/runs/${encodeURIComponent(runId)}/instructions`,
+    { instruction },
+  );
+}
+
+export async function signalAgentPageChanged(
+  runId: string,
+  revision: string,
+): Promise<{ runId: string; status: string; message: string }> {
+  return postJson(
+    `/api/agent/runs/${encodeURIComponent(runId)}/page-changed`,
+    { revision },
+  );
+}
+
+export function applyAgentRun(runId: string): Promise<PatchApplyResult> {
+  return postJson<PatchApplyResult>(
+    `/api/agent/runs/${encodeURIComponent(runId)}/apply`,
+    {},
+  );
+}
+
 export function applyPagePatch(
   page: PageDocument,
   patch: PagePatch,

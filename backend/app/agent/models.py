@@ -1,18 +1,25 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from copy import deepcopy
 from typing import Protocol
 
-from app.schemas.agent import AgentContext, AgentPlan
+from app.schemas.agent import (
+    AgentContext,
+    AgentPlan,
+    AgentReviewDecision,
+    AgentTaskExecution,
+    AgentTaskSpec,
+)
 from app.schemas.component import (
     CodePatchRequest,
     ComponentFilePatch,
     ComponentPropDefinition,
     CustomComponentManifest,
 )
-from app.schemas.page import ComponentNode
-from app.schemas.patch import PagePatch
+from app.schemas.page import ComponentNode, PageDocument, ValidationIssue
+from app.schemas.patch import PagePatch, PatchDiff
 from app.services.component_registry import load_component_manifests
 
 
@@ -20,16 +27,58 @@ class AgentModelError(Exception):
     pass
 
 
+class AgentCancelledError(Exception):
+    pass
+
+
+class AgentInterruptedError(Exception):
+    pass
+
+
+ControlCheck = Callable[[], bool]
+
+
 class AgentModel(Protocol):
     name: str
 
-    def plan(self, context: AgentContext) -> AgentPlan: ...
+    def plan(
+        self,
+        context: AgentContext,
+        cancel_check: ControlCheck | None = None,
+    ) -> AgentPlan: ...
+
+    def execute_task(
+        self,
+        context: AgentContext,
+        plan: AgentPlan,
+        task: AgentTaskSpec,
+        working_page: PageDocument,
+        feedback: list[str] | None = None,
+        cancel_check: ControlCheck | None = None,
+        interrupt_check: ControlCheck | None = None,
+    ) -> AgentTaskExecution: ...
 
     def generate_patch(
         self,
         context: AgentContext,
         plan: AgentPlan,
     ) -> PagePatch: ...
+
+    def review_task(
+        self,
+        context: AgentContext,
+        plan: AgentPlan,
+        task: AgentTaskSpec,
+        working_page: PageDocument,
+        execution: AgentTaskExecution,
+        candidate_page: PageDocument | None,
+        diff: PatchDiff | None,
+        validation_issues: list[ValidationIssue],
+        attempt: int,
+        feedback: list[str] | None = None,
+        cancel_check: ControlCheck | None = None,
+        interrupt_check: ControlCheck | None = None,
+    ) -> AgentReviewDecision: ...
 
 
 def _find_node(node: ComponentNode, node_id: str) -> ComponentNode | None:
@@ -45,12 +94,36 @@ def _find_node(node: ComponentNode, node_id: str) -> ComponentNode | None:
 class FakeAgentModel:
     name = "fake-v1"
 
-    def plan(self, context: AgentContext) -> AgentPlan:
+    def plan(
+        self,
+        context: AgentContext,
+        cancel_check: ControlCheck | None = None,
+    ) -> AgentPlan:
         instruction = context.instruction.casefold()
         if any(word in instruction for word in ("登录页", "登录页面", "login page")):
             return AgentPlan(
                 intent="createLoginPage",
                 summary="使用现有组件创建一个可交互的登录页面演示。",
+                goal=context.instruction,
+                tasks=[
+                    AgentTaskSpec(
+                        id="build-login-page",
+                        title="搭建登录页面",
+                        objective=(
+                            "使用现有布局、卡片、输入和按钮组件搭建可交互登录页，"
+                            "设置页面状态、数据绑定和提交事件。"
+                        ),
+                        target_node_ids=[context.page.root.id],
+                        acceptance_criteria=[
+                            "页面包含账号和密码输入框",
+                            "登录按钮会更新页面状态并显示提示",
+                        ],
+                    )
+                ],
+                final_acceptance_criteria=[
+                    "页面通过结构校验并可预览",
+                    "只使用已注册的组件和合法属性",
+                ],
             )
 
         if any(word in instruction for word in ("按钮", "button")):
@@ -68,6 +141,16 @@ class FakeAgentModel:
                 summary="在目标位置新增一个主要操作按钮。",
                 target_node_id=selected.id,
                 target_position=position,
+                goal=context.instruction,
+                tasks=[
+                    AgentTaskSpec(
+                        id="add-button",
+                        title="添加操作按钮",
+                        objective="在指定目标附近插入一个主要操作按钮。",
+                        target_node_ids=[selected.id],
+                        acceptance_criteria=["新增一个已注册的按钮组件"],
+                    )
+                ],
             )
 
         if any(word in instruction for word in ("改名", "名称", "rename")):
@@ -80,10 +163,100 @@ class FakeAgentModel:
             return AgentPlan(
                 intent="renamePage",
                 summary=f"将页面名称改为“{match.group(1).strip()}”。",
+                goal=context.instruction,
+                tasks=[
+                    AgentTaskSpec(
+                        id="rename-page",
+                        title="修改页面名称",
+                        objective=f"将页面名称改为“{match.group(1).strip()}”。",
+                        acceptance_criteria=[
+                            f"页面名称为“{match.group(1).strip()}”"
+                        ],
+                    )
+                ],
             )
 
         raise AgentModelError(
             "FakeAgentModel 只支持新增按钮、页面改名和登录页演示。"
+        )
+
+    def execute_task(
+        self,
+        context: AgentContext,
+        plan: AgentPlan,
+        task: AgentTaskSpec,
+        working_page: PageDocument,
+        feedback: list[str] | None = None,
+        cancel_check: ControlCheck | None = None,
+        interrupt_check: ControlCheck | None = None,
+    ) -> AgentTaskExecution:
+        if task.kind in {"read_only", "verification"}:
+            return AgentTaskExecution(
+                task_id=task.id,
+                summary=f"已确认任务“{task.title}”对应的页面状态。",
+            )
+        execution_context = context.model_copy(
+            update={
+                "page": working_page,
+                "previous_issues": [],
+            }
+        )
+        patch = self.generate_patch(execution_context, plan)
+        return AgentTaskExecution(
+            task_id=task.id,
+            summary=f"已完成任务“{task.title}”。",
+            patch=patch,
+        )
+
+    def review_task(
+        self,
+        context: AgentContext,
+        plan: AgentPlan,
+        task: AgentTaskSpec,
+        working_page: PageDocument,
+        execution: AgentTaskExecution,
+        candidate_page: PageDocument | None,
+        diff: PatchDiff | None,
+        validation_issues: list[ValidationIssue],
+        attempt: int,
+        feedback: list[str] | None = None,
+        cancel_check: ControlCheck | None = None,
+        interrupt_check: ControlCheck | None = None,
+    ) -> AgentReviewDecision:
+        if execution.status == "blocked":
+            return AgentReviewDecision(
+                decision="fail" if attempt >= task.max_attempts else "revise",
+                summary=execution.summary,
+                required_changes=["解除阻塞原因后重新执行任务。"],
+            )
+        if validation_issues:
+            return AgentReviewDecision(
+                decision="fail" if attempt >= task.max_attempts else "revise",
+                summary="候选 Patch 未通过确定性校验。",
+                required_changes=[issue.message for issue in validation_issues],
+                failed_criteria=[issue.code for issue in validation_issues],
+            )
+        if task.kind == "mutation" and execution.patch is None:
+            return AgentReviewDecision(
+                decision="revise",
+                summary="任务要求修改页面，但没有提交 PagePatch。",
+                required_changes=["提交符合页面契约的 PagePatch。"],
+            )
+        if task.kind == "mutation" and candidate_page is None:
+            return AgentReviewDecision(
+                decision="revise",
+                summary="没有生成可验证的候选页面。",
+                required_changes=["重新执行任务并提交有效 Patch。"],
+            )
+        if task.kind == "mutation" and diff is None:
+            return AgentReviewDecision(
+                decision="revise",
+                summary="任务没有产生页面变化。",
+                required_changes=["生成确实会修改页面的操作。"],
+            )
+        return AgentReviewDecision(
+            decision="pass",
+            summary=f"任务“{task.title}”满足执行要求。",
         )
 
     def generate_patch(

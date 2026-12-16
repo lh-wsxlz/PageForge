@@ -204,6 +204,21 @@ class AgentRunRecord(Base):
     )
 
 
+class AgentCheckpointRecord(Base):
+    __tablename__ = "agent_run_checkpoints"
+
+    run_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(40), nullable=False)
+    state: Mapped[dict] = mapped_column(JSON, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        onupdate=utcnow,
+        nullable=False,
+    )
+
+
 class MemoryRecord(Base):
     __tablename__ = "memories"
     __table_args__ = (

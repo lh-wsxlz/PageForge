@@ -18,6 +18,7 @@ import {
   insertNode,
   moveNode,
   moveSibling,
+  pruneDanglingBehaviors,
   removeNode,
   setNodeProp,
   type DropPosition,
@@ -308,7 +309,9 @@ export function usePageEditor(source: PageDocument) {
     }
 
     const parentId = findNodeLocation(page.value.root, nodeId)?.parent?.id;
-    const changed = commit("删除组件", (root) => removeNode(root, nodeId));
+    const changed = commit("删除组件", (root) =>
+      removeNode(root, nodeId, page.value.behaviors),
+    );
     if (changed) {
       selectedId.value = parentId ?? page.value.root.id;
     }
@@ -621,6 +624,7 @@ export function usePageEditor(source: PageDocument) {
   ): void {
     const before = clone(page.value);
     page.value = clone(nextPage);
+    pruneDanglingBehaviors(page.value);
     pushHistory(label, before);
     recordSnapshot(label);
     selectedId.value =
@@ -628,6 +632,10 @@ export function usePageEditor(source: PageDocument) {
       page.value.root.children[0]?.id ??
       page.value.root.id;
     lastPropertyEdit = { key: "", at: 0 };
+  }
+
+  function repairPageBehaviors(): number {
+    return pruneDanglingBehaviors(page.value);
   }
 
   watch(page, persistPage, { deep: true });
@@ -674,6 +682,7 @@ export function usePageEditor(source: PageDocument) {
     restoreSnapshot,
     selectNode,
     applyExternalPage,
+    repairPageBehaviors,
   };
 }
 

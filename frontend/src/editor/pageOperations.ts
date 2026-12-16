@@ -1,4 +1,4 @@
-import type { ComponentNode } from "@/types/page";
+import type { BehaviorSpec, ComponentNode, PageDocument } from "@/types/page";
 
 export type DropPosition = "before" | "inside" | "after";
 
@@ -144,7 +144,11 @@ export function moveNode(
   return true;
 }
 
-export function removeNode(root: ComponentNode, nodeId: string): boolean {
+export function removeNode(
+  root: ComponentNode,
+  nodeId: string,
+  behaviors?: BehaviorSpec,
+): boolean {
   if (nodeId === root.id) {
     return false;
   }
@@ -154,8 +158,82 @@ export function removeNode(root: ComponentNode, nodeId: string): boolean {
     return false;
   }
 
+  const removedNodeIds = new Set(
+    flattenNodes(location.node).map((node) => node.id),
+  );
   location.parent.children.splice(location.index, 1);
+  if (behaviors) {
+    pruneNodeBehaviors(behaviors, removedNodeIds);
+  }
   return true;
+}
+
+export function pruneNodeBehaviors(
+  behaviors: BehaviorSpec,
+  removedNodeIds: ReadonlySet<string>,
+): number {
+  let removed = 0;
+  for (const key of Object.keys(behaviors.bindings ?? {})) {
+    if (removedNodeIds.has(behaviorOwnerId(key))) {
+      delete behaviors.bindings![key];
+      removed += 1;
+    }
+  }
+  for (const key of Object.keys(behaviors.events)) {
+    if (removedNodeIds.has(behaviorOwnerId(key))) {
+      delete behaviors.events[key];
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+export function pruneDanglingBehaviors(page: PageDocument): number {
+  const existingNodeIds = new Set(
+    flattenNodes(page.root).map((node) => node.id),
+  );
+  const behaviorNodeIds = new Set(
+    [
+      ...Object.keys(page.behaviors.bindings ?? {}),
+      ...Object.keys(page.behaviors.events),
+    ].map(behaviorOwnerId),
+  );
+  const danglingNodeIds = new Set(
+    [...behaviorNodeIds].filter(
+      (nodeId) => !existingNodeIds.has(nodeId),
+    ),
+  );
+
+  return (
+    pruneNodeBehaviors(page.behaviors, danglingNodeIds) +
+    pruneMalformedBehaviorKeys(page.behaviors)
+  );
+}
+
+function behaviorOwnerId(key: string): string {
+  return key.split(".", 1)[0] ?? "";
+}
+
+function pruneMalformedBehaviorKeys(behaviors: BehaviorSpec): number {
+  let removed = 0;
+  for (const key of Object.keys(behaviors.bindings ?? {})) {
+    if (isMalformedBehaviorKey(key)) {
+      delete behaviors.bindings![key];
+      removed += 1;
+    }
+  }
+  for (const key of Object.keys(behaviors.events)) {
+    if (isMalformedBehaviorKey(key)) {
+      delete behaviors.events[key];
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+function isMalformedBehaviorKey(key: string): boolean {
+  const separator = key.indexOf(".");
+  return separator <= 0 || separator === key.length - 1;
 }
 
 export function moveSibling(

@@ -1,6 +1,6 @@
 # PageForge Agent 策略草案
 
-状态：核心策略已确认并落地。M3 页面 Agent、M4 持久化与运行状态、M5 受控组件/CodePatch/导出、M6 记忆与评测已经实现；M7 多 Agent 视觉评审保留为可选实验，当前没有可度量的独立子问题支持引入多 Agent。
+状态：核心策略已确认并落地。M3 页面 Agent、M4 持久化与运行状态、M5 受控组件/CodePatch/导出、M6 记忆与评测已经实现。页面 Agent 已升级为 Planner、Executor、Reviewer 的顺序多角色工作流；并行写页面和基于截图的视觉评审仍保留为可选实验。
 
 M5 没有突破 M3 的安全边界：页面 Agent 仍只输出 `PagePatch`；源码只能通过独立 `CodePatch` 进入白名单文件与隔离目录，导入只允许 `vue` 和同一补丁内的相对文件，保存前必须通过 Vue 类型检查与 Vite 构建，预览运行在无同源权限且禁止网络连接的 iframe 中。
 
@@ -129,86 +129,110 @@ Agent 生成补丁后，前端展示变更摘要和 Diff：
 
 用户确认后才应用。低风险自动应用模式可以后续增加，但第一阶段不默认开启。
 
-### 3.5 单 Graph 优先
+### 3.5 顺序多角色协作
 
-M3 使用一个 LangGraph 工作流和多个专用节点，不使用多 Agent 协作。
+页面 Agent 使用一个 LangGraph 工作流承载三个明确角色：
 
-多 Agent 会提高成本、延迟和状态一致性难度。只有当自定义组件生成或视觉审查被证明是独立、可度量的子问题时，才引入 Subgraph 或多 Agent。
+- Planner：根据预装的组件、预设、样式和当前页面拆解尽量少的任务，不能修改画布。
+- Executor：一次只执行一个任务，直接使用预装上下文生成候选 Patch；信息确实缺失时才调用读取工具。
+- Reviewer：只读任务、候选 Patch、Diff 和确定性校验结果，输出 `pass | revise | replan | fail`。
 
-## 4. 建议的 LangGraph 工作流
+确定性 Gate 是普通程序，不是 Agent，负责 Revision、Patch 应用和整页校验。每次任务通过审查后才写入运行级工作副本。第一阶段不并行写同一页面，因为多个 Executor 同时生成 Patch 会带来合并冲突、顺序不确定和审查结果过期；`dependsOn` 已保留给未来独立页面或只读并行任务。
+
+共享状态由编排器单独写入。Agent 只读取状态快照并提交结果，所有状态提交递增 `state_version`；过期的结果不能覆盖新状态。Redis 保存实时检查点和控制收件箱，MySQL 保存持久检查点和最终页面。
+
+## 4. 当前 LangGraph 工作流
 
 ```text
-请求归一化
-  ↓
-页面上下文构建
-  ↓
-组件与预设检索
-  ↓
-任务规划
-  ↓
-补丁生成
-  ↓
-确定性校验
-  ├── 通过 → 生成 Diff → 等待用户确认
-  └── 失败 → 自动修复（最多 2 次）→ 再校验
+START
+→ normalize_request
+→ build_context
+→ retrieve_assets
+→ plan_tasks（Planner）
+→ validate_execution_plan
+→ select_task
+   ├─ 无剩余任务 → final_validation → awaiting_confirmation
+   └─ 有任务 → execute_task（Executor）
+                → deterministic_gate
+                   ├─ 失败且未达上限 → 带问题返工 → select_task
+                   ├─ 失败且达上限 → failed
+                   └─ 通过 → review_task（Reviewer）
+                              ├─ pass → 提交到 working_page → select_task
+                              ├─ revise → 带 requiredChanges 返工
+                              ├─ replan → Planner 重排剩余任务（最多 2 次）
+                              └─ fail → failed
+
+安全点控制：
+取消 → cancelled
+用户追加要求 → 丢弃未提交候选结果 → replan_tasks
+画布被手动修改 → 停止旧运行 → cancelled（不覆盖用户编辑）
 ```
 
 节点职责：
 
 ### 请求归一化
 
+- 先计算 Revision，并用 `PageValidator` 校验基础页面；历史绑定或事件已损坏时直接说明原因，不进入模型循环。
 - 识别新页面生成、页面修改、局部节点修改或解释请求。
 - 限制输入长度。
 - 提取当前选中的节点。
 
 ### 页面上下文构建
 
-避免把完整项目无限塞入上下文，建议发送：
+每次运行在上下文构建阶段一次性发送以下快照，避免在工具循环中重复探索：
 
-- 当前页面树摘要：节点 ID、组件、父子关系。
-- 选中节点的完整子树。
-- 相关节点的完整属性和样式。
-- 与任务有关的绑定和事件。
-- 页面 Revision。
+- 当前完整结构化页面，包括节点、属性、样式、绑定和事件。
+- 已安装组件清单、版本、属性、事件和子节点约束。
+- 可用组件预设、Design Token 和结构化样式规则。
+- 页面 Revision、选中节点和最多 8 条相关记忆。
 
 ### 组件与预设检索
 
-由工具按关键词检索，不让模型直接假设组件名称。
+正常运行直接向模型提供完整组件、预设和 Token 目录；模型只使用真实 ID、版本和字段，不靠猜测。下列工具保留为按需回退，不要求模型重复读取已经预装的资产：
 
 - `search_components`
 - `get_component_manifest`
 - `search_component_presets`
 - `get_component_preset`
 
-### 任务规划
+### 任务规划（Planner）
 
-输出高层计划，不直接修改页面：
+输出 `AgentPlan` 和 1–8 个 `AgentTaskSpec`，不直接修改页面。每个任务包含目标、类型、依赖、目标节点、验收条件和最大尝试次数。没有任务列表的旧版 `AgentPlan` 会被兼容为一个单任务计划。
 
-- 需要哪些组件。
-- 是新增、删除还是修改。
-- 是否需要新增状态。
-- 是否需要事件或数据绑定。
-- 是否存在信息缺失。
+编辑请求应尽量拆成最少的修改任务，不额外生成“记录基线”或“再次验证”任务。同一卡片、表单、弹窗或页面区域及其紧耦合的节点、状态、绑定和事件视为一个任务，不按单个输入框或按钮拆分。若模型仍返回 `read_only` / `verification` 任务，`select_task` 会将其标为 `skipped`，对应检查由确定性 Gate 和 Reviewer 完成。
 
-### 补丁生成
+### 任务执行（Executor）
 
-输出结构化 `PagePatch`。补丁必须引用真实组件 ID、版本和合法属性。
+Executor 每次只看到一个任务和当前工作副本，优先直接使用已预装的页面与资产快照，通过一个 `PagePatch` 完成同一任务内的节点、状态、绑定和事件。页面读取、资产检索和 Diff 工具仅在信息缺失时作为回退。修改任务必须通过 `submit_task_execution` 提交 `PagePatch`；只读或验证任务不能提交 Patch。执行结果不会直接写 MySQL，也不会直接覆盖工作副本。
 
-### 确定性校验
+### 确定性 Gate
 
-不调用 LLM。使用 Pydantic、JSON Schema 和领域校验器完成。
+Gate 由普通代码执行：
 
-### 自动修复
+- 修改任务必须有 Patch，Patch 必须基于当前工作副本 Revision。
+- `PagePatchApplier.apply()` 执行结构校验和整页语义校验。
+- 没有实际变化、只读任务提交修改、Patch 校验失败都会被拦截。
+- 未达 `maxAttempts` 时把问题列表交给 Executor 返工。
 
-只把校验错误和原始请求重新交给模型，最多修复 2 次。连续失败则中止并说明原因。
+### Reviewer
 
-### 人工确认
+Reviewer 只读查看任务验收条件、候选 Patch、Diff、Gate 结果和此前反馈，输出结构化审查决定。Reviewer 没有写入画布的工具，不能绕过协调器直接提交修改。
 
-使用 LangGraph `interrupt` 或等价机制暂停。前端确认后继续应用。
+### 最终校验与人工确认
+
+所有任务完成后，`final_validation` 再次校验整页并计算原始页面到工作副本的累计 Diff。服务端返回待确认结果，不自动写 MySQL。用户确认后调用 `/api/agent/runs/{runId}/apply`，服务端检查页面 Revision 仍等于本次运行的 `baseRevision`，再顺序应用已通过的 Patch，并在一个 SQLAlchemy 事务中写入页面和版本。
+
+### 控制收件箱与安全点
+
+运行中的取消、追加要求和画布变更写入 Redis Stream。编排器在每个 Agent、工具循环和状态提交前检查控制消息：
+
+- 取消：停止模型流和后续工具，丢弃未提交结果，状态变为 `cancelled`。
+- 追加要求：丢弃当前候选结果，保留已通过任务，让 Planner 重排剩余任务。
+- 画布被手动修改：停止旧运行，不覆盖手动编辑。
 
 ## 5. Agent 工具边界
 
-第一版建议暴露以下工具：
+当前暴露的工具：
 
 | 工具 | 作用 |
 | --- | --- |
@@ -216,22 +240,32 @@ M3 使用一个 LangGraph 工作流和多个专用节点，不使用多 Agent �
 | `get_component_manifest` | 获取组件属性、事件、子节点约束 |
 | `search_component_presets` | 搜索可复用预设 |
 | `get_component_preset` | 展开预设默认属性 |
-| `validate_page_patch` | 校验补丁 |
-| `submit_page_patch` | 提交补丁供人工确认 |
+| `get_style_catalog` | 获取结构化样式 Schema 和设计 Token |
+| `get_design_tokens` | 获取项目 Token 名称、值和 CSS 变量 |
+| `list_custom_components` | 列出用户自定义组件 |
+| `get_page_summary` | 读取当前工作页面摘要 |
+| `get_node_subtree` | 读取指定节点子树 |
+| `get_page_behaviors` | 读取状态绑定和事件 |
+| `get_page_source_view` | 读取完整结构化 Page IR |
+| `get_current_diff` | 读取本次运行的累计 Diff |
+| `validate_page_patch` | 兼容保留；正常任务循环不暴露，提交后由确定性 Gate 校验 |
+| `submit_plan` | Planner 提交任务计划 |
+| `submit_task_execution` | Executor 提交单任务结果和 Patch |
+| `submit_review_decision` | Reviewer 提交审查决定 |
 
 不是所有函数都必须是 LLM Tool。检索和校验可以是普通服务，由 Graph 节点直接调用。
 
 ## 6. 上下文与记忆策略
 
-M3 使用短期上下文：
+运行时使用短期上下文：
 
 - 当前请求。
 - 当前页面 Revision。
 - 当前选中节点。
-- 最近一次已确认的 Agent 修改。
-- 工具检索结果。
+- 当前完整页面、组件清单、预设、Design Token 和样式规则快照。
+- 最近一次已确认的 Agent 修改及按需工具结果。
 
-长期记忆推迟到 M6。M3 不把历史聊天全部注入模型。
+历史聊天不会全部注入模型；M6 只注入检索后的少量长期记忆。
 
 ## 7. 模型接入策略
 
@@ -256,7 +290,26 @@ AgentModel
 
 模型配置放后端环境变量，不把密钥发送到前端。
 
-当前 `ChatModelAdapter` 通过 OpenAI 兼容的 Chat Completions 接口运行，模型可调用组件、预设、样式和 Patch 校验工具。适配器只接受通过 `submit_plan` 或 `submit_page_patch` 工具提交的结构化结果；工具参数和最终结果都会再次经过 Pydantic 与领域校验。模型服务地址、名称、超时和工具轮数均由后端环境变量配置。
+当前 `ChatModelAdapter` 通过 OpenAI 兼容的 Chat Completions 接口运行，并以不同系统提示和工具白名单实现 Planner、Executor、Reviewer 三个角色：
+
+- Planner 直接使用预装资产与页面生成任务计划，必要时可回退到组件、预设、Token 和样式检索工具，并提交 `submit_plan`。
+- Executor 直接使用预装上下文提交 `submit_task_execution`，页面读取、Diff 和资产检索工具仅作缺失信息回退；不再调用 `validate_page_patch`。
+- Reviewer 没有工具，只能提交 `submit_review_decision`。
+
+工具参数和最终结果都会再次经过 Pydantic 与领域校验，每个任务提交后立即进入确定性 Gate。模型服务地址、名称、超时、工具轮数、单次运行模型调用次数和 Token 预算均由后端环境变量配置；达到预算时会在下一次模型调用前停止运行。
+
+### 每次模型调用的 Token 观测
+
+`ChatModelAdapter` 在每次调用 Chat Completions 接口后读取响应中的 `usage`，记录一条独立的 `AgentModelCall`；工具循环包含多个模型请求时，每一轮都会单独记录，而不是只记录一次 Agent 角色调用。
+
+每条记录包含：
+
+- 调用序号、角色（Planner / Executor / Reviewer）、阶段和工作副本任务 ID。
+- 任务尝试次数与当前工具轮次。
+- 模型名称，以及输入、输出和总 Token。
+- 调用状态（完成 / 失败）。
+
+`prompt_tokens` / `completion_tokens` 和 `input_tokens` / `output_tokens` 两种 OpenAI 兼容字段都会识别。供应商未返回 `usage` 或请求失败时，字段保持为空，不按 0 或文本长度估算。运行结果同时保存逐次记录和汇总，并写入 Redis/MySQL 检查点，因此失败、取消和恢复正常运行的 Token 记录不会丢失。
 
 ## 8. 安全边界
 
@@ -306,13 +359,14 @@ AgentModel
 7. 建立黄金用例和回归测试。
 8. 最后再评估是否需要视觉审查 Subgraph 或多 Agent。
 
-## 11. 需要确认的策略决策
+## 11. 当前生效的策略决策
 
-建议默认值：
+已确认并采用：
 
 1. M3 只编辑页面，不生成代码组件。
 2. Agent 输出领域 Patch，不输出整页 JSON。
 3. 所有修改先 Diff、后确认。
-4. 使用单 LangGraph，不采用多 Agent。
+4. 使用单 LangGraph 编排 Planner、Executor、Reviewer 顺序协作，不并行写同一页面。
 5. 先实现 FakeAgentModel，再接真实模型。
-6. 记忆系统到 M6，不进入 M3 主流程。
+6. 记忆系统在上下文构建阶段注入最多 8 条相关经验。
+7. 页面修改只在运行级工作副本累计，用户确认后检查 Revision 并事务提交。

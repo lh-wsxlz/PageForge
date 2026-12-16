@@ -3,8 +3,8 @@ import { computed, ref } from "vue";
 
 import { componentById } from "@/registry/components";
 import type {
+  AgentModelCall,
   AgentRunResult,
-  AgentTraceStep,
   NodeChange,
 } from "@/types/agent";
 
@@ -12,7 +12,6 @@ const props = defineProps<{
   open: boolean;
   busy: boolean;
   result: AgentRunResult | null;
-  trace: AgentTraceStep[];
   error: string;
   notice: string;
   selectedLabel: string;
@@ -22,6 +21,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   toggle: [];
   run: [instruction: string];
+  amend: [instruction: string];
   cancel: [];
   confirm: [];
   discard: [];
@@ -37,6 +37,9 @@ const quickPrompts = [
 const status = computed(() => {
   if (props.busy) {
     return "运行中";
+  }
+  if (props.result?.status === "cancelled") {
+    return "已停止";
   }
   if (props.error || props.result?.status === "failed") {
     return "未完成";
@@ -110,6 +113,155 @@ const canRun = computed(
   () => !props.busy && instruction.value.trim().length > 0,
 );
 
+const taskRows = computed(() => {
+  const result = props.result;
+  if (!result?.plan) {
+    return [];
+  }
+  const progress = new Map(
+    result.taskProgress.map((item) => [item.taskId, item]),
+  );
+  return result.plan.tasks.map((task, index) => {
+    const current = progress.get(task.id);
+    return {
+      id: task.id,
+      title: task.title,
+      status: current?.status ?? "pending",
+      attempts: current?.attempts ?? 0,
+      review: current?.lastReview?.summary ?? "",
+      index: index + 1,
+    };
+  });
+});
+
+const executionLabel = computed(() => {
+  const result = props.result;
+  if (!result) {
+    return "";
+  }
+  if (result.replanCount > 0) {
+    return `返工 ${result.repairAttempts} · 重规划 ${result.replanCount}`;
+  }
+  return result.repairAttempts
+    ? `返工 ${result.repairAttempts} 次`
+    : "一次通过";
+});
+
+const taskTitles = computed(
+  () =>
+    new Map(
+      (props.result?.plan?.tasks ?? []).map((task) => [
+        task.id,
+        task.title,
+      ]),
+    ),
+);
+
+const modelCallRows = computed<AgentModelCall[]>(
+  () => props.result?.modelCalls ?? [],
+);
+
+const tokenSummary = computed(() => {
+  const calls = modelCallRows.value;
+  if (!calls.length) {
+    return null;
+  }
+  const usage = props.result?.tokenUsage;
+  const reportedCalls =
+    usage?.reportedCalls ??
+    calls.filter(hasTokenUsage).length;
+  return {
+    modelCalls: usage?.modelCalls ?? calls.length,
+    reportedCalls,
+    inputTokens:
+      usage?.inputTokens ?? sumCallTokens(calls, "inputTokens"),
+    outputTokens:
+      usage?.outputTokens ?? sumCallTokens(calls, "outputTokens"),
+    totalTokens:
+      usage?.totalTokens ?? sumCallTokens(calls, "totalTokens"),
+    incomplete: reportedCalls < calls.length,
+  };
+});
+
+function taskStatusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    pending: "等待",
+    running: "执行中",
+    passed: "通过",
+    revise: "需返工",
+    replanned: "已重规划",
+    failed: "失败",
+    skipped: "跳过",
+  };
+  return labels[status] ?? status;
+}
+
+function agentRoleLabel(agent: AgentModelCall["agent"]): string {
+  const labels: Record<AgentModelCall["agent"], string> = {
+    planner: "规划 Agent",
+    executor: "执行 Agent",
+    reviewer: "审查 Agent",
+    component: "组件 Agent",
+    unknown: "模型",
+  };
+  return labels[agent] ?? agent;
+}
+
+function modelStageLabel(stage: string): string {
+  const labels: Record<string, string> = {
+    plan: "规划",
+    plan_tasks: "初始规划",
+    replan_tasks: "重规划",
+    execute_task: "执行任务",
+    review_task: "任务审查",
+    generate_page_patch: "生成 Patch",
+    generate_component: "生成组件",
+  };
+  return labels[stage] ?? stage;
+}
+
+function modelCallTask(call: AgentModelCall): string {
+  if (!call.taskId) {
+    return "";
+  }
+  return taskTitles.value.get(call.taskId) ?? call.taskId;
+}
+
+function hasTokenUsage(call: AgentModelCall): boolean {
+  return (
+    call.inputTokens != null ||
+    call.outputTokens != null ||
+    call.totalTokens != null
+  );
+}
+
+function formatTokens(value?: number | null): string {
+  return value == null ? "—" : value.toLocaleString("zh-CN");
+}
+
+function callUsageState(call: AgentModelCall): string {
+  if (!hasTokenUsage(call)) {
+    return call.status === "failed" ? "请求失败 · 无用量" : "服务未返回用量";
+  }
+  return call.status === "failed" ? "请求失败" : "";
+}
+
+function sumCallTokens(
+  calls: AgentModelCall[],
+  key: "inputTokens" | "outputTokens" | "totalTokens",
+): number | null {
+  let total = 0;
+  let found = false;
+  for (const call of calls) {
+    const value = call[key];
+    if (value != null) {
+      total += value;
+      found = true;
+    }
+  }
+  return found ? total : null;
+}
+
 function describeNode(node: NodeChange): string {
   return (
     node.displayName ||
@@ -143,6 +295,16 @@ function submit(): void {
 function usePrompt(prompt: string): void {
   instruction.value = prompt;
 }
+
+function sendAmendment(): void {
+  const value = instruction.value.trim();
+  if (!props.busy || !value) {
+    return;
+  }
+  emit("amend", value);
+  instruction.value = "";
+}
+
 </script>
 
 <template>
@@ -166,7 +328,10 @@ function usePrompt(prompt: string): void {
           'agent-dock__status--busy': busy,
           'agent-dock__status--pending':
             result?.status === 'awaiting_confirmation',
-          'agent-dock__status--error': error || result?.status === 'failed',
+          'agent-dock__status--error':
+            error ||
+            result?.status === 'failed' ||
+            result?.status === 'cancelled',
         }"
       >
         {{ status }}
@@ -226,18 +391,7 @@ function usePrompt(prompt: string): void {
         >
           <span></span>
           <div class="agent-progress__content">
-            <p>
-              {{
-                trace.at(-1)?.message ??
-                  "正在读取页面上下文并启动 Graph。"
-              }}
-            </p>
-            <ol v-if="trace.length" class="agent-live-trace">
-              <li v-for="step in trace.slice(-4)" :key="`${step.node}-${step.message}`">
-                <code>{{ step.node }}</code>
-                <span>{{ step.message }}</span>
-              </li>
-            </ol>
+            <p>Agent 正在处理页面，执行过程已写入日志。</p>
             <button
               v-if="canCancel"
               class="agent-cancel-button"
@@ -245,6 +399,14 @@ function usePrompt(prompt: string): void {
               @click="emit('cancel')"
             >
               取消运行
+            </button>
+            <button
+              v-if="canCancel && instruction.trim()"
+              class="agent-cancel-button"
+              type="button"
+              @click="sendAmendment"
+            >
+              追加要求并重规划
             </button>
           </div>
         </div>
@@ -259,8 +421,27 @@ function usePrompt(prompt: string): void {
               <h3>{{ result.plan?.summary ?? result.patch?.summary }}</h3>
             </div>
             <code>
-              {{ result.repairAttempts ? `修复 ${result.repairAttempts} 次` : "一次通过" }}
+              {{ executionLabel }}
             </code>
+          </div>
+
+          <div v-if="taskRows.length" class="agent-tasks">
+            <div
+              v-for="row in taskRows"
+              :key="row.id"
+              class="agent-tasks__row"
+              :class="`agent-tasks__row--${row.status}`"
+            >
+              <span>{{ row.index }}</span>
+              <div>
+                <strong>{{ row.title }}</strong>
+                <small>
+                  {{ taskStatusLabel(row.status) }}
+                  <template v-if="row.attempts"> · 第 {{ row.attempts }} 次尝试</template>
+                </small>
+                <p v-if="row.review">{{ row.review }}</p>
+              </div>
+            </div>
           </div>
 
           <div v-if="diffRows.length" class="agent-diff">
@@ -278,16 +459,6 @@ function usePrompt(prompt: string): void {
             这个 Patch 没有产生可见的页面差异。
           </p>
 
-          <details class="agent-trace">
-            <summary>查看 Graph 执行轨迹</summary>
-            <ol>
-              <li v-for="step in result.trace" :key="`${step.node}-${step.message}`">
-                <code>{{ step.node }}</code>
-                <span>{{ step.message }}</span>
-              </li>
-            </ol>
-          </details>
-
           <div class="agent-result__actions">
             <button type="button" class="agent-discard" @click="emit('discard')">
               放弃修改
@@ -304,16 +475,90 @@ function usePrompt(prompt: string): void {
         </section>
 
         <section
-          v-else-if="result?.status === 'failed'"
+          v-else-if="result?.status === 'failed' || result?.status === 'cancelled'"
           class="agent-failed"
         >
-          <strong>这次没有生成可应用的修改</strong>
+          <strong>
+            {{
+              result.status === "cancelled"
+                ? "运行已停止"
+                : "这次没有生成可应用的修改"
+            }}
+          </strong>
           <p>{{ result.error ?? "请调整描述后重试。" }}</p>
           <ul v-if="result.validationIssues.length">
             <li v-for="issue in result.validationIssues" :key="issue.code">
               {{ issue.code }}：{{ issue.message }}
             </li>
           </ul>
+        </section>
+
+        <section v-if="tokenSummary" class="agent-token-usage">
+          <header class="agent-token-usage__summary">
+            <div>
+              <span>模型用量</span>
+              <strong>
+                {{ tokenSummary.modelCalls }} 次调用 ·
+                {{ formatTokens(tokenSummary.totalTokens) }} Token
+              </strong>
+            </div>
+            <small v-if="tokenSummary.incomplete">
+              已上报 {{ tokenSummary.reportedCalls }}/{{ tokenSummary.modelCalls }}
+              次，缺失用量不会按 0 计算
+            </small>
+          </header>
+
+          <dl class="agent-token-totals">
+            <div>
+              <dt>输入</dt>
+              <dd>{{ formatTokens(tokenSummary.inputTokens) }}</dd>
+            </div>
+            <div>
+              <dt>输出</dt>
+              <dd>{{ formatTokens(tokenSummary.outputTokens) }}</dd>
+            </div>
+            <div>
+              <dt>合计</dt>
+              <dd>{{ formatTokens(tokenSummary.totalTokens) }}</dd>
+            </div>
+          </dl>
+
+          <details class="agent-model-calls" open>
+            <summary>每次调用明细</summary>
+            <ol>
+              <li
+                v-for="call in modelCallRows"
+                :key="call.sequence"
+                :class="{ 'is-failed': call.status === 'failed' }"
+              >
+                <div class="agent-model-calls__meta">
+                  <span>#{{ call.sequence }}</span>
+                  <strong>
+                    {{ agentRoleLabel(call.agent) }} ·
+                    {{ modelStageLabel(call.stage) }}
+                  </strong>
+                  <code>{{ call.model }}</code>
+                </div>
+                <small>
+                  第 {{ call.roundIndex }} 轮
+                  <template v-if="call.attempt">
+                    · 第 {{ call.attempt }} 次尝试
+                  </template>
+                  <template v-if="call.taskId">
+                    · {{ modelCallTask(call) }}
+                  </template>
+                </small>
+                <div class="agent-model-calls__tokens">
+                  <span>输入 {{ formatTokens(call.inputTokens) }}</span>
+                  <span>输出 {{ formatTokens(call.outputTokens) }}</span>
+                  <strong>合计 {{ formatTokens(call.totalTokens) }}</strong>
+                  <em v-if="callUsageState(call)">
+                    {{ callUsageState(call) }}
+                  </em>
+                </div>
+              </li>
+            </ol>
+          </details>
         </section>
       </section>
     </Transition>

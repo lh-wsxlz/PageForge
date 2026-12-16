@@ -54,12 +54,86 @@ export interface AgentPlan {
   summary: string;
   targetNodeId?: string;
   targetPosition?: "before" | "inside" | "after";
+  goal?: string;
+  assumptions: string[];
+  tasks: AgentTaskSpec[];
+  finalAcceptanceCriteria: string[];
+}
+
+export interface AgentTaskSpec {
+  id: string;
+  title: string;
+  objective: string;
+  kind: "mutation" | "read_only" | "verification";
+  dependsOn: string[];
+  targetNodeIds: string[];
+  acceptanceCriteria: string[];
+  maxAttempts: number;
+}
+
+export interface AgentTaskProgress {
+  taskId: string;
+  status:
+    | "pending"
+    | "running"
+    | "passed"
+    | "revise"
+    | "replanned"
+    | "failed"
+    | "skipped";
+  attempts: number;
+  summaries: string[];
+  patchesApplied: number;
+  lastReview?: AgentReviewDecision;
+}
+
+export interface AgentReviewDecision {
+  decision: "pass" | "revise" | "replan" | "fail";
+  summary: string;
+  requiredChanges: string[];
+  failedCriteria: string[];
+}
+
+export interface AgentTaskReview extends AgentReviewDecision {
+  taskId: string;
+  attempt: number;
 }
 
 export interface AgentTraceStep {
   node: string;
   status: string;
   message: string;
+  agent?: string;
+  taskId?: string;
+}
+
+export type AgentModelRole =
+  | "planner"
+  | "executor"
+  | "reviewer"
+  | "component"
+  | "unknown";
+
+export interface AgentModelCall {
+  sequence: number;
+  agent: AgentModelRole;
+  stage: string;
+  model: string;
+  status: "completed" | "failed";
+  taskId?: string;
+  attempt?: number;
+  roundIndex: number;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  totalTokens?: number | null;
+}
+
+export interface AgentTokenUsage {
+  modelCalls: number;
+  reportedCalls: number;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  totalTokens?: number | null;
 }
 
 export interface AgentAssetSummary {
@@ -70,15 +144,23 @@ export interface AgentAssetSummary {
 }
 
 export interface AgentRunResult {
-  status: "awaiting_confirmation" | "failed";
+  status: "awaiting_confirmation" | "failed" | "cancelled";
   baseRevision: string;
   runId?: string;
   plan?: AgentPlan;
   patch?: PagePatch;
+  patches: PagePatch[];
   diff?: PatchDiff;
   candidateRevision?: string;
   validationIssues: ValidationIssue[];
   repairAttempts: number;
+  replanCount: number;
+  stateVersion: number;
+  totalToolRounds: number;
+  tokenUsage?: AgentTokenUsage;
+  modelCalls?: AgentModelCall[];
+  taskProgress: AgentTaskProgress[];
+  reviews: AgentTaskReview[];
   trace: AgentTraceStep[];
   assets: AgentAssetSummary[];
   idMappings: Record<string, string>;
