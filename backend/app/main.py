@@ -11,12 +11,21 @@ from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from sqlalchemy.exc import IntegrityError
 
 from app.agent.chat_model import create_agent_model
+from app.agent.evaluation import (
+    evaluate_agent_suite,
+    load_agent_eval_cases,
+)
 from app.agent.graph import AgentRunService
+from app.agent.models import FakeAgentModel
+from app.agent.usage import capture_model_usage, summarize_model_usage
 from app.database import Database
 from app.memory_service import MemoryService
 from app.run_store import create_run_store
 from app.schemas.agent import (
     AgentMemorySummary,
+    AgentEvaluationCaseSummary,
+    AgentEvaluationReportView,
+    AgentInsights,
     AgentRequest,
     AgentRunCheckpoint,
     AgentRunCancelResult,
@@ -25,9 +34,17 @@ from app.schemas.agent import (
     AgentRunEventList,
     AgentRunInstructionRequest,
     AgentRunRecord,
+    AgentRunInsight,
     AgentRunResult,
     AgentRunStatus,
     AgentTraceStep,
+)
+from app.schemas.audit import AgentAuditEvent
+from app.schemas.changeset import (
+    AgentChangeSetPreview,
+    ChangeSetApplyResult,
+    ChangeSetResourcePreview,
+    PreparedChangeSetResource,
 )
 from app.schemas.component import (
     CodePatchRequest,
@@ -49,11 +66,15 @@ from app.schemas.integration import (
     ScriptModuleRuntimeView,
     ScriptModuleSaveRequest,
 )
-from app.schemas.page import PageDocument, ValidationResult
+from app.schemas.page import PageDocument, ValidationIssue, ValidationResult
 from app.schemas.memory import (
     MemoryCleanupResult,
+    MemoryCompressionApplyRequest,
+    MemoryCompressionPreview,
     MemoryCompressionResult,
+    MemoryCompressionSource,
     MemoryCreateRequest,
+    MemoryUpdateRequest,
     MemoryView,
 )
 from app.schemas.patch import (
@@ -81,10 +102,16 @@ from app.services.component_registry import (
     load_example_page,
 )
 from app.services.code_sandbox import CodeSandboxService
+from app.services.changeset import (
+    build_overlay_catalog,
+    compile_resource_drafts,
+    resolve_draft_references,
+)
 from app.services.component_references import collect_component_refs
 from app.services.live_assets import (
     configure_asset_repository,
     get_runtime_preset,
+    runtime_asset_catalog,
     search_runtime_presets,
 )
 from app.services.page_validator import PageValidator
@@ -108,6 +135,16 @@ def _database_url() -> str:
         return configured
     local_path = (PROJECT_ROOT / "data" / "pageforge.db").as_posix()
     return f"sqlite:///{local_path}"
+
+
+def _positive_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(5.0, float(raw))
+    except ValueError as error:
+        raise ValueError(f"{name} must be a number.") from error
 
 app = FastAPI(
     title="PageForge Agent API",
@@ -137,13 +174,17 @@ agent_service = AgentRunService(
         AgentMemorySummary(
             id=item.id,
             kind=item.kind,
-            content=item.content,
+            content=item.content[:400],
         )
         for item in memory_service.search(
             DEFAULT_PROJECT_ID,
             instruction,
         )
     ],
+    max_run_seconds=_positive_float_env(
+        "AGENT_RUN_TIMEOUT_SECONDS",
+        300.0,
+    ),
 )
 run_state_store = create_run_store()
 export_service = ProjectExportService()
@@ -938,10 +979,19 @@ def component_preset(preset_id: str) -> dict:
 def memory_items(
     q: str = "",
     project_id: str = Query(DEFAULT_PROJECT_ID, alias="projectId"),
+    kind: str | None = None,
+    source: str | None = None,
 ) -> list[MemoryView]:
-    if q.strip():
-        return memory_service.search(project_id, q)
-    return memory_service.list(project_id)
+    items = (
+        memory_service.search(project_id, q)
+        if q.strip()
+        else memory_service.list(project_id)
+    )
+    if kind:
+        items = [item for item in items if item.kind == kind]
+    if source:
+        items = [item for item in items if item.source == source]
+    return items
 
 
 @app.post("/api/memory", response_model=MemoryView)
@@ -952,7 +1002,29 @@ def remember_item(request: MemoryCreateRequest) -> MemoryView:
         content=request.content,
         importance=request.importance,
         ttl_days=request.ttl_days,
+        source=request.source,
+        pinned=request.pinned,
     )
+
+
+@app.patch("/api/memory/{memory_id}", response_model=MemoryView)
+def update_memory_item(
+    memory_id: int,
+    request: MemoryUpdateRequest,
+) -> MemoryView:
+    changes = request.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(
+            status_code=422,
+            detail="至少需要修改一项记忆属性。",
+        )
+    try:
+        updated = memory_service.update(memory_id, changes)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if updated is None:
+        raise HTTPException(status_code=404, detail="记忆不存在。")
+    return updated
 
 
 @app.delete("/api/memory/{memory_id}")
@@ -981,6 +1053,94 @@ def cleanup_memory(
     return MemoryCleanupResult(
         deleted=memory_service.cleanup_expired(project_id)
     )
+
+
+@app.post(
+    "/api/memory/compress/preview",
+    response_model=MemoryCompressionPreview,
+)
+def preview_memory_compression(
+    project_id: str = Query(DEFAULT_PROJECT_ID, alias="projectId"),
+) -> MemoryCompressionPreview:
+    candidates = memory_service.agent_compression_candidates(project_id)
+    remaining = len(memory_service.list(project_id))
+    if len(candidates) < 2:
+        return MemoryCompressionPreview(
+            can_apply=False,
+            model=agent_model.name,
+            remaining=remaining,
+            candidate_count=len(candidates),
+            reason="至少需要两条未固定的 Agent 任务经验才能压缩。",
+        )
+    generate = getattr(agent_model, "compress_memories", None)
+    if not callable(generate):
+        return MemoryCompressionPreview(
+            can_apply=False,
+            model=agent_model.name,
+            remaining=remaining,
+            candidate_count=len(candidates),
+            reason="当前模型不支持 Agent 记忆压缩。",
+        )
+    try:
+        with capture_model_usage() as usage:
+            proposal = generate(candidates)
+    except Exception as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Agent 记忆压缩失败：{error}",
+        ) from error
+    usage_summary = summarize_model_usage(usage.calls)
+    by_id = {item.id: item for item in candidates}
+    selected = [
+        by_id[item_id]
+        for item_id in dict.fromkeys(proposal.source_ids)
+        if item_id in by_id
+    ]
+    if len(selected) < 2:
+        return MemoryCompressionPreview(
+            can_apply=False,
+            model=agent_model.name,
+            remaining=remaining,
+            candidate_count=len(candidates),
+            input_tokens=usage_summary.input_tokens,
+            output_tokens=usage_summary.output_tokens,
+            total_tokens=usage_summary.total_tokens,
+            reason="模型没有选出至少两条可压缩的任务经验。",
+        )
+    return MemoryCompressionPreview(
+        can_apply=True,
+        summary=proposal.summary,
+        sources=[
+            MemoryCompressionSource(
+                id=item.id,
+                updated_at=item.updated_at,
+            )
+            for item in selected
+        ],
+        remaining=remaining,
+        candidate_count=len(candidates),
+        model=agent_model.name,
+        input_tokens=usage_summary.input_tokens,
+        output_tokens=usage_summary.output_tokens,
+        total_tokens=usage_summary.total_tokens,
+    )
+
+
+@app.post(
+    "/api/memory/compress/apply",
+    response_model=MemoryCompressionResult,
+)
+def apply_memory_compression(
+    request: MemoryCompressionApplyRequest,
+) -> MemoryCompressionResult:
+    try:
+        return memory_service.apply_agent_compression(
+            request.project_id,
+            request.summary,
+            request.sources,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @app.get("/api/examples/welcome")
@@ -1027,9 +1187,15 @@ def generate_agent_patch(
             checkpoint_hook=_checkpoint_hook(run_id),
             control_provider=_control_provider(run_id),
             interrupt_check=lambda: run_state_store.has_controls(run_id),
+            audit_hook=_audit_hook(run_id),
         )
     except Exception as error:
-        result = _failed_run_result(request, run_id, str(error))
+        result = _failed_run_result(
+            request,
+            run_id,
+            str(error),
+            error_code=getattr(error, "code", "runtime_error"),
+        )
     final = _with_run_id(result, run_id)
     _persist_agent_result(run_id, request, final)
     return final
@@ -1072,6 +1238,7 @@ def stream_agent_patch(
                 checkpoint_hook=_checkpoint_hook(run_id),
                 control_provider=_control_provider(run_id),
                 interrupt_check=lambda: run_state_store.has_controls(run_id),
+                audit_hook=_audit_hook(run_id),
             ):
                 if event == "trace" and isinstance(data, AgentTraceStep):
                     trace.append(data)
@@ -1101,6 +1268,7 @@ def stream_agent_patch(
                 run_id,
                 str(error),
                 trace,
+                error_code=getattr(error, "code", "runtime_error"),
             )
             payload = _serialize_result(failed)
             run_state_store.append_event(run_id, "result", payload)
@@ -1139,6 +1307,146 @@ def agent_run(run_id: str) -> AgentRunRecord:
 
 
 @app.get(
+    "/api/agent/runs/{run_id}/audit",
+    response_model=list[AgentAuditEvent],
+)
+def agent_run_audit(
+    run_id: str,
+    limit: int = Query(500, ge=1, le=2000),
+) -> list[AgentAuditEvent]:
+    record = workspace_repository.get_run(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    return workspace_repository.list_audit_events(run_id, limit)
+
+
+@app.get("/api/agent/insights", response_model=AgentInsights)
+def agent_insights(
+    limit: int = Query(30, ge=1, le=100),
+) -> AgentInsights:
+    records = workspace_repository.list_runs(limit)
+    insights: list[AgentRunInsight] = []
+    status_counts = {
+        "awaiting_confirmation": 0,
+        "applied": 0,
+        "failed": 0,
+        "cancelled": 0,
+    }
+    total_calls = 0
+    reported_calls = 0
+    total_tokens = 0
+    token_runs = 0
+    durations: list[int] = []
+    for item in records:
+        status = str(item["status"])
+        if status in status_counts:
+            status_counts[status] += 1
+        result_data = item.get("result")
+        calls = 0
+        tokens: int | None = None
+        duration_ms: int | None = None
+        error_code: str | None = None
+        if isinstance(result_data, dict):
+            try:
+                result = AgentRunResult.model_validate(result_data)
+            except ValueError:
+                result = None
+            if result is not None:
+                calls = result.token_usage.model_calls
+                tokens = result.token_usage.total_tokens
+                duration_ms = result.duration_ms
+                error_code = result.error_code
+        total_calls += calls
+        reported_calls += calls if tokens is not None else 0
+        if tokens is not None:
+            total_tokens += tokens
+            token_runs += 1
+        if duration_ms is not None:
+            durations.append(duration_ms)
+        insights.append(
+            AgentRunInsight(
+                id=item["id"],
+                page_id=item.get("page_id"),
+                instruction=item["instruction"],
+                status=status,
+                model_calls=calls,
+                total_tokens=tokens,
+                duration_ms=duration_ms,
+                error=item.get("error"),
+                error_code=error_code,
+                created_at=item["created_at"],
+                updated_at=item["updated_at"],
+            )
+        )
+    total = len(records)
+    applied = status_counts["applied"]
+    return AgentInsights(
+        total_runs=total,
+        awaiting_confirmation=status_counts["awaiting_confirmation"],
+        applied=applied,
+        failed=status_counts["failed"],
+        cancelled=status_counts["cancelled"],
+        applied_rate=round(applied / total, 4) if total else 0,
+        total_model_calls=total_calls,
+        reported_model_calls=reported_calls,
+        total_tokens=total_tokens if token_runs else None,
+        average_tokens_per_run=(
+            round(total_tokens / token_runs, 1)
+            if token_runs
+            else None
+        ),
+        average_duration_ms=(
+            round(sum(durations) / len(durations), 1)
+            if durations
+            else None
+        ),
+        recent_runs=insights,
+    )
+
+
+@app.get(
+    "/api/agent/evaluations/cases",
+    response_model=list[AgentEvaluationCaseSummary],
+)
+def agent_evaluation_cases() -> list[AgentEvaluationCaseSummary]:
+    return [
+        AgentEvaluationCaseSummary(
+            id=case.id,
+            category=case.category,
+            instruction=case.instruction,
+        )
+        for case in load_agent_eval_cases()
+    ]
+
+
+@app.get(
+    "/api/agent/evaluations",
+    response_model=list[AgentEvaluationReportView],
+)
+def agent_evaluation_reports(
+    limit: int = Query(20, ge=1, le=100),
+) -> list[AgentEvaluationReportView]:
+    return workspace_repository.list_evaluation_reports(limit)
+
+
+@app.post(
+    "/api/agent/evaluations/offline",
+    response_model=AgentEvaluationReportView,
+)
+def run_offline_agent_evaluation() -> AgentEvaluationReportView:
+    report = evaluate_agent_suite(FakeAgentModel())
+    return workspace_repository.save_evaluation_report(
+        model=report.model,
+        mode="offline",
+        report=report.model_dump(
+            mode="json",
+            by_alias=True,
+            exclude_none=True,
+        ),
+    )
+
+
+@app.get(
     "/api/agent/runs/{run_id}/events",
     response_model=AgentRunEventList,
 )
@@ -1165,6 +1473,77 @@ def agent_run_checkpoint(run_id: str) -> dict:
     if checkpoint is None:
         raise HTTPException(status_code=404, detail="Checkpoint not found.")
     return checkpoint
+
+
+@app.get(
+    "/api/agent/runs/{run_id}/changeset",
+    response_model=AgentChangeSetPreview,
+)
+def agent_run_changeset(run_id: str) -> AgentChangeSetPreview:
+    record = workspace_repository.get_run(run_id)
+    if record is None or not record["result"]:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    result = AgentRunResult.model_validate(record["result"])
+    change_set = result.change_set
+    if change_set is None:
+        return AgentChangeSetPreview(
+            run_id=run_id,
+            base_revision=result.base_revision,
+            summary=(
+                result.patch.summary
+                if result.patch is not None
+                else ""
+            ),
+            page_patch_count=len(result.patches),
+        )
+    prepared = [
+        PreparedChangeSetResource(draft=draft)
+        for draft in change_set.resource_drafts
+    ]
+    versions, version_issues = (
+        workspace_repository.preview_change_set_versions(prepared)
+    )
+    issues_by_key: dict[str, list[ValidationIssue]] = {}
+    for issue in version_issues:
+        if issue.path.startswith("resourceDrafts["):
+            try:
+                index = int(
+                    issue.path.split("[", 1)[1].split("]", 1)[0]
+                )
+            except (IndexError, ValueError):
+                continue
+            if 0 <= index < len(change_set.resource_drafts):
+                key = change_set.resource_drafts[index].key
+                issues_by_key.setdefault(key, []).append(issue)
+    resources = [
+        ChangeSetResourcePreview(
+            key=draft.key,
+            kind=draft.kind,
+            id=draft.id,
+            mode=draft.mode,
+            base_version=draft.base_version,
+            planned_version=versions.get(draft.key),
+            title=getattr(draft, "title", draft.id),
+            summary=draft.summary,
+            valid=not issues_by_key.get(draft.key),
+            issues=issues_by_key.get(draft.key, []),
+        )
+        for draft in change_set.resource_drafts
+    ]
+    general_issues = [
+        issue
+        for issue in version_issues
+        if not issue.path.startswith("resourceDrafts[")
+    ]
+    return AgentChangeSetPreview(
+        run_id=run_id,
+        base_revision=change_set.base_revision,
+        summary=change_set.summary,
+        resources=resources,
+        page_patch_count=len(change_set.page_patches),
+        valid=not version_issues,
+        issues=general_issues,
+    )
 
 
 def _latest_agent_checkpoint(
@@ -1301,9 +1680,15 @@ def resume_agent_run(run_id: str) -> AgentRunResult:
             checkpoint_hook=_checkpoint_hook(run_id),
             control_provider=_control_provider(run_id),
             interrupt_check=lambda: run_state_store.has_controls(run_id),
+            audit_hook=_audit_hook(run_id),
         )
     except Exception as error:
-        result = _failed_run_result(request, run_id, str(error))
+        result = _failed_run_result(
+            request,
+            run_id,
+            str(error),
+            error_code=getattr(error, "code", "runtime_error"),
+        )
     final = _with_run_id(result, run_id)
     _persist_agent_result(run_id, request, final)
     return final
@@ -1311,16 +1696,38 @@ def resume_agent_run(run_id: str) -> AgentRunResult:
 
 @app.post(
     "/api/agent/runs/{run_id}/apply",
-    response_model=PatchApplyResult,
+    response_model=ChangeSetApplyResult,
 )
-def apply_agent_run(run_id: str) -> PatchApplyResult:
+def apply_agent_run(run_id: str) -> ChangeSetApplyResult:
+    audit = _audit_hook(run_id)
     record = workspace_repository.get_run(run_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Agent run not found.")
+    audit(
+        {
+            "event_type": "apply_started",
+            "status": "running",
+            "summary": "开始应用 Agent ChangeSet。",
+            "payload": {"runId": run_id},
+        }
+    )
     if not record["result"]:
         raise HTTPException(status_code=409, detail="Agent 运行尚未完成。")
 
     result = AgentRunResult.model_validate(record["result"])
+    if record["status"] == "applied":
+        audit(
+            {
+                "event_type": "apply_conflict",
+                "status": "conflict",
+                "summary": "ChangeSet 已应用，拒绝重复提交。",
+                "payload": {"errorCode": "already_applied"},
+            }
+        )
+        raise HTTPException(
+            status_code=409,
+            detail="该 Agent 修改已经应用，不能重复提交。",
+        )
     if result.status != AgentRunStatus.AWAITING_CONFIRMATION:
         raise HTTPException(
             status_code=409,
@@ -1330,6 +1737,11 @@ def apply_agent_run(run_id: str) -> PatchApplyResult:
     patches = result.patches or ([result.patch] if result.patch else [])
     if not patches:
         raise HTTPException(status_code=409, detail="没有可应用的 Patch。")
+    resource_drafts = (
+        result.change_set.resource_drafts
+        if result.change_set is not None
+        else []
+    )
 
     checkpoint = _latest_agent_checkpoint(run_id)
     checkpoint_page = (
@@ -1352,7 +1764,7 @@ def apply_agent_run(run_id: str) -> PatchApplyResult:
         id_mappings = {}
         applied = patch_applier.apply(page, patches[0])
         if not applied.applied or applied.page is None:
-            return PatchApplyResult(
+            return ChangeSetApplyResult(
                 applied=False,
                 previous_revision=page_revision(page),
                 issues=[
@@ -1383,44 +1795,159 @@ def apply_agent_run(run_id: str) -> PatchApplyResult:
             status_code=409,
             detail="最终检查点不属于当前页面，已拒绝应用。",
         )
-    final_validation = validator.validate(page)
-    if not final_validation.valid:
-        return PatchApplyResult(
-            applied=False,
-            previous_revision=page_revision(request.page),
-            issues=final_validation.issues,
-        )
-
-    expected_revision = result.base_revision
-    saved = workspace_repository.save_page_if_revision(
-        page,
-        expected_revision=expected_revision,
-        label=f"Agent 应用：{request.instruction[:100]}",
-    )
-    if saved is None:
+    if resource_drafts and checkpoint_page is None:
         raise HTTPException(
             status_code=409,
-            detail="页面已被其他操作修改，请重新生成 Agent 修改。",
+            detail=(
+                "该 ChangeSet 缺少可验证的最终检查点，"
+                "无法安全解析资源草稿，请重新生成修改。"
+            ),
         )
 
-    final_diff = patch_applier.diff(request.page, page)
-    workspace_repository.save_run(
-        run_id=run_id,
-        page_id=request.page.id,
-        instruction=record["instruction"],
-        status="applied",
-        request=record["request"],
-        result=record["result"],
-        error=None,
+    compiled, compile_issues = compile_resource_drafts(
+        resource_drafts,
+        sandbox=code_sandbox_service,
+        compiler=script_compiler_service,
     )
-    return PatchApplyResult(
-        applied=True,
-        previous_revision=expected_revision,
-        revision=saved.revision,
-        issues=[],
+    if compile_issues:
+        audit(
+            {
+                "event_type": "apply_rejected",
+                "status": "failed",
+                "summary": "ChangeSet 资源编译校验失败。",
+                "payload": {
+                    "issues": [item.code for item in compile_issues]
+                },
+            }
+        )
+        return ChangeSetApplyResult(
+            applied=False,
+            previous_revision=result.base_revision,
+            issues=compile_issues,
+        )
+    prepared_resources = [
+        PreparedChangeSetResource(
+            draft=draft,
+            compiled_source=(
+                compiled[draft.key].compiled_source
+                if draft.key in compiled
+                else None
+            ),
+            preview_id=(
+                compiled[draft.key].preview_id
+                if draft.key in compiled
+                else None
+            ),
+        )
+        for draft in resource_drafts
+    ]
+
+    base_catalog = runtime_asset_catalog()
+
+    def finalize_page(
+        candidate_page: PageDocument,
+        versions: dict[str, str],
+    ):
+        resolved, resolve_issues = resolve_draft_references(
+            candidate_page,
+            versions,
+        )
+        if resolve_issues or resolved is None:
+            return None, resolve_issues
+        catalog = build_overlay_catalog(
+            resource_drafts,
+            base=base_catalog,
+            assigned_versions=versions,
+        )
+        validation = validator.validate(resolved, catalog)
+        if not validation.valid:
+            return None, validation.issues
+        return resolved, []
+
+    expected_revision = result.base_revision
+    transaction = workspace_repository.apply_change_set(
+        run_id=run_id,
         page=page,
+        expected_revision=expected_revision,
+        label=f"Agent 应用：{request.instruction[:100]}",
+        resources=prepared_resources,
+        finalize_page=finalize_page,
+    )
+    if not transaction.applied or transaction.page is None:
+        conflict_codes = {
+            "stale_page_revision",
+            "resource_create_conflict",
+            "resource_not_found",
+            "resource_archived",
+            "resource_version_conflict",
+        }
+        if any(
+            issue.code in conflict_codes
+            for issue in transaction.issues
+        ):
+            audit(
+                {
+                    "event_type": "apply_conflict",
+                    "status": "conflict",
+                    "summary": "ChangeSet 应用发生版本或页面冲突。",
+                    "payload": {
+                        "issues": [
+                            issue.code for issue in transaction.issues
+                        ]
+                    },
+                }
+            )
+            raise HTTPException(
+                status_code=409,
+                detail="；".join(
+                    issue.message for issue in transaction.issues
+                ),
+            )
+        audit(
+            {
+                "event_type": "apply_rejected",
+                "status": "failed",
+                "summary": "ChangeSet 未通过最终校验，未写入任何正式数据。",
+                "payload": {
+                    "issues": [
+                        issue.code for issue in transaction.issues
+                    ]
+                },
+            }
+        )
+        return ChangeSetApplyResult(
+            applied=False,
+            previous_revision=expected_revision,
+            issues=transaction.issues,
+        )
+
+    final_page = transaction.page
+    final_diff = patch_applier.diff(request.page, final_page)
+    memory_service.record_agent_result(
+        DEFAULT_PROJECT_ID,
+        request.instruction,
+        result,
+    )
+    audit(
+        {
+            "event_type": "apply_applied",
+            "status": "completed",
+            "summary": "ChangeSet 已统一写入页面与资源版本。",
+            "payload": {
+                "revision": transaction.revision,
+                "resourceVersions": transaction.resource_versions,
+            },
+        }
+    )
+    return ChangeSetApplyResult(
+        applied=True,
+        previous_revision=transaction.previous_revision,
+        revision=transaction.revision,
+        issues=[],
+        page=final_page,
         diff=final_diff,
         id_mappings=id_mappings,
+        resource_versions=transaction.resource_versions,
     )
 
 
@@ -1484,11 +2011,6 @@ def _persist_agent_result(
         result=payload,
         error=result.error,
     )
-    memory_service.record_agent_result(
-        DEFAULT_PROJECT_ID,
-        request.instruction,
-        result,
-    )
 
 
 def _checkpoint_hook(run_id: str):
@@ -1501,6 +2023,13 @@ def _checkpoint_hook(run_id: str):
             status=checkpoint.status,
             state=payload,
         )
+
+    return save
+
+
+def _audit_hook(run_id: str):
+    def save(event: dict) -> None:
+        workspace_repository.append_audit_event(run_id, event)
 
     return save
 
@@ -1538,6 +2067,7 @@ def _failed_run_result(
     run_id: str,
     error: str,
     trace: list[AgentTraceStep] | None = None,
+    error_code: str = "runtime_error",
 ) -> AgentRunResult:
     return AgentRunResult(
         status=AgentRunStatus.FAILED,
@@ -1545,6 +2075,7 @@ def _failed_run_result(
         run_id=run_id,
         trace=trace or [],
         error=error,
+        error_code=error_code,
     )
 
 

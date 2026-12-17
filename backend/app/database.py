@@ -264,6 +264,46 @@ class AgentCheckpointRecord(Base):
     )
 
 
+class AgentAuditRecord(Base):
+    __tablename__ = "agent_audit_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "run_id",
+            "sequence",
+            name="uq_agent_audit_sequence",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(60), nullable=False)
+    status: Mapped[str] = mapped_column(String(40), nullable=False)
+    stage: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    task_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        nullable=False,
+    )
+
+
+class AgentEvaluationReportRecord(Base):
+    __tablename__ = "agent_evaluation_reports"
+
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    model: Mapped[str] = mapped_column(String(160), nullable=False)
+    mode: Mapped[str] = mapped_column(String(40), nullable=False)
+    report: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        nullable=False,
+    )
+
+
 class MemoryRecord(Base):
     __tablename__ = "memories"
     __table_args__ = (
@@ -279,6 +319,16 @@ class MemoryRecord(Base):
     kind: Mapped[str] = mapped_column(String(40), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(20),
+        default="user",
+        nullable=False,
+    )
+    pinned: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+    )
     importance: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     hits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -314,6 +364,20 @@ _COLUMN_MIGRATIONS: tuple[
         "component_versions.archived",
         "component_versions",
         "archived",
+        "BOOLEAN NOT NULL DEFAULT 0",
+    ),
+    (
+        3,
+        "memories.source",
+        "memories",
+        "source",
+        "VARCHAR(20) NOT NULL DEFAULT 'user'",
+    ),
+    (
+        4,
+        "memories.pinned",
+        "memories",
+        "pinned",
         "BOOLEAN NOT NULL DEFAULT 0",
     ),
 )

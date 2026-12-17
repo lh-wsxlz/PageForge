@@ -74,11 +74,13 @@ def record_model_call(
     model: str,
     stage: str,
     round_index: int,
+    retry_index: int = 0,
     status: str = "completed",
-) -> None:
+    error_code: str | None = None,
+) -> AgentModelCall | None:
     capture = _capture.get()
     if capture is None:
-        return
+        return None
 
     scope = _call_scope.get()
     input_tokens, output_tokens, total_tokens = _response_usage(response)
@@ -90,21 +92,27 @@ def record_model_call(
         total_tokens = input_tokens + output_tokens
 
     capture.sequence += 1
-    capture.calls.append(
-        AgentModelCall(
-            sequence=capture.sequence,
-            agent=agent,
-            stage=(scope.stage if scope and scope.stage else stage),
-            model=model,
-            status=status,
-            task_id=scope.task_id if scope else None,
-            attempt=scope.attempt if scope else None,
-            round_index=round_index,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            total_tokens=total_tokens,
-        )
+    call = AgentModelCall(
+        sequence=capture.sequence,
+        agent=agent,
+        stage=(scope.stage if scope and scope.stage else stage),
+        model=model,
+        status=status,
+        task_id=scope.task_id if scope else None,
+        attempt=scope.attempt if scope else None,
+        round_index=round_index,
+        retry_index=retry_index,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+        error_code=error_code,
     )
+    capture.calls.append(call)
+    return call
+
+
+def current_model_call_scope() -> ModelCallScope | None:
+    return _call_scope.get()
 
 
 def summarize_model_usage(

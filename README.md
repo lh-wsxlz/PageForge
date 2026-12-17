@@ -4,7 +4,7 @@ PageForge Agent 是一个面向 Vue 3 的 AI 原生页面生成工作台。Agent
 
 ## 当前进度
 
-M0–M6 已经完成，并已加入 Planner、Executor、Reviewer 三个 Agent 角色的顺序协作。三个角色共享由编排器维护的版本化会话状态；页面写入仍保持单写入者，不并行修改同一页面。当前版本已经形成从页面编辑、Agent 生成、持久化、代码导出、自定义组件到记忆和评测的完整闭环：
+M0–M6.5 已经完成，并已加入 Planner、Executor、Reviewer 三个 Agent 角色的顺序协作。三个角色共享由编排器维护的版本化会话状态；页面写入仍保持单写入者，不并行修改同一页面。当前版本已经形成从页面编辑、Agent 生成、持久化、代码导出、自定义组件到记忆、审计和评测的完整闭环：
 
 - Vue 3 组件注册表与递归页面渲染器。
 - 组件定义、组件预设与页面实例分离，使用稳定 ID 和版本引用。
@@ -13,11 +13,14 @@ M0–M6 已经完成，并已加入 Planner、Executor、Reviewer 三个 Agent �
 - 右侧常用样式检查器和画布尺寸拖拽。
 - Schema v1 本地页面自动迁移到 v2。
 - `PagePatch` v1、页面 Revision、确定性应用器和结构化 Diff。
+- 统一 `AgentChangeSet`：累计页面补丁与最多一个组件、一个脚本和一个接口草稿一起校验、确认和事务应用；草稿使用 `draft:<key>`，正式版本由服务端分配。
 - LangGraph 多角色工作流：Planner 拆解任务，Executor 逐项调用工具和提交 Patch，Reviewer 审查结果，确定性 Gate 校验结构与 Patch。
 - `AgentModel` 接口、确定性 `FakeAgentModel` 与真实模型适配器；每个任务支持带问题返工和最多两次重规划。
 - 版本化会话状态、Redis 实时检查点、MySQL 持久化检查点、控制收件箱和取消检查。
 - OpenAI 兼容模型的 Function Calling 工具循环；组件、预设、Token、样式规则和当前页面会先一次性预装，模型只在信息缺失时按需调用读取工具，Patch 统一交给确定性 Gate 校验。
+- 单次运行总超时、瞬时模型错误有限重试、调用次数与 Token 预算、固定角色工具白名单和追加式运行审计；审计不记录密钥或认证 Header。
 - 画布内 Agent 指令台、结构化 Diff、Graph 轨迹和人工确认应用。
+- Agent 指令台会同时展示 ChangeSet 资源草稿、计划版本和校验问题。
 - Agent 执行过程的 SSE 实时推送，生成期间可查看每个 Graph 节点进度、任务尝试和 Reviewer 结论。
 - 用户可在运行中取消、追加要求，手动编辑画布会在下一个安全点停止旧运行，避免覆盖编辑。
 - SQLAlchemy 数据模型与仓储，支持页面版本、回滚、组件版本、预设、Design Token、运行记录和记忆。
@@ -28,13 +31,16 @@ M0–M6 已经完成，并已加入 Planner、Executor、Reviewer 三个 Agent �
 - 脚本在后端编译、浏览器隔离 iframe 中执行；接口由统一运行时处理路径参数、查询参数、超时、取消、Cookie/Bearer 认证和错误状态。
 - 隔离 iframe 预览，使用无同源权限和 CSP `connect-src 'none'` 阻止访问宿主数据与外部网络。
 - 确定性 Vue 3 工程导出，包含页面 Schema、运行时、组件、样式变量、精确版本的脚本、接口和自定义组件源码，并通过真实 Vite 构建测试。
-- 项目级任务总结、偏好、去重、检索、过期清理和任务摘要压缩。
+- 用户与 Agent 共同管理的项目记忆：来源、固定、增删改查、检索、过期清理、Agent 压缩预览和确认合并；用户记忆与固定记忆不会被 Agent 自动删除。
+- “Agent 记忆与评测”界面展示运行统计、最近执行、模型与工具审计、黄金用例和离线回归结果；离线回归使用 Fake 模型，不消耗真实 AI Token。
 - 从组件库向画布拖入组件，支持嵌套、移动和排序。
 - 根据组件 Manifest 自动生成属性编辑控件。
 - 通过右键菜单复制、上移、下移或删除节点。
 - 撤销、重做、浏览器自动保存和页面快照。
 - 页面状态、组件属性绑定、条件渲染、循环数据和过渡预设。
-- `setState`、`request`、`runScript`、`navigate`、`showToast`、`openModal` 和 `sequence` 动作。
+- 前后端共享事件与动作契约；右侧可视化编辑器支持状态、接口、脚本、提示、弹窗、顺序动作和条件分支。
+- 事件键、表达式、结果传递、嵌套限制和认证边界见 `docs/BEHAVIOR_MODEL.md`。
+- `setState`、`request`、`runScript`、`navigate`、`showToast`、`openModal`、`sequence` 和 `condition` 动作。
 - 模拟请求、Toast、弹窗和实时执行日志。
 - FastAPI 组件查询、示例页面与页面语义校验接口。
 
@@ -66,6 +72,7 @@ Planner 和 Executor 默认直接使用已预装的真实资产与完整当前�
 - `POST /api/pages/revision`：计算页面 Revision。
 - `POST /api/page-patches/apply`：在页面副本上校验并应用 Patch，返回新页面和 Diff。
 - `POST /api/agent/generate`：运行多角色 LangGraph，返回待确认的任务计划、Patch 列表、Diff、任务进度、Reviewer 结论、执行轨迹和逐次模型调用的 Token 用量。
+- `GET /api/agent/runs/{runId}/changeset`：补充 ChangeSet 资源的计划版本与冲突预览。
 - `POST /api/agent/generate/stream`：使用 SSE 逐节点返回 Planner、Validator、Executor、Reviewer 和协调器轨迹，最后返回完整 Agent 结果。
 
 页面应用、手动编辑和 Agent 应用都会写入 SQLAlchemy 仓储；每次 Revision 变化生成页面版本，用户可以在版本面板恢复云端历史或本地快照。
@@ -78,17 +85,20 @@ Planner 和 Executor 默认直接使用已预装的真实资产与完整当前�
 - `POST /api/assets/presets/sync`、`POST /api/assets/tokens/sync`：同步浏览器资产到后端。
 - `GET /api/agent/runs/{runId}`、`GET /api/agent/runs/{runId}/events`：查看运行和 SSE 事件。
 - `GET /api/agent/runs/{runId}/checkpoint`：读取当前运行的最新版本化检查点。
+- `GET /api/agent/runs/{runId}/audit`：读取模型调用、工具白名单、预算、超时和应用审计。
 - `POST /api/agent/runs/{runId}/cancel`、`POST /api/agent/runs/{runId}/resume`：取消或恢复运行。
 - `POST /api/agent/runs/{runId}/instructions`：向运行中的控制收件箱追加要求，在当前任务的安全点触发重规划。
 - `POST /api/agent/runs/{runId}/page-changed`：通知 Agent 画布已被手动修改，停止旧运行并丢弃未提交结果。
-- `POST /api/agent/runs/{runId}/apply`：检查页面 Revision 后，按顺序事务应用所有已通过的 Patch。
+- `POST /api/agent/runs/{runId}/apply`：重新编译资源，复查页面 Revision 与资源 `baseVersion`，在一个事务中应用页面和全部资源版本。
 - `POST /api/export`：下载可独立构建的 Vue 3 工程 ZIP。
 - `GET/POST/DELETE /api/custom-components...`：自定义组件版本、CodePatch 校验和删除。
 - `GET/POST/DELETE /api/script-modules...`：脚本模块、不可变版本与引用保护归档。
 - `GET/POST/DELETE /api/api-operations...`：接口操作、固定路径/认证模式和版本管理。
 - `POST /api/agent/script/generate`、`POST /api/agent/api-operation/generate`：生成待人工确认的版本化草稿。
 - `POST /api/agent/component/generate`：生成待确认的组件 CodePatch。
-- `GET/POST /api/memory`、`POST /api/memory/compress`：项目记忆管理。
+- `GET/POST/PATCH/DELETE /api/memory`：用户新增、编辑、固定、筛选和删除记忆。
+- `POST /api/memory/compress/preview`、`POST /api/memory/compress/apply`：Agent 压缩预览、Token 用量和确认合并。
+- `GET /api/agent/insights`、`GET/POST /api/agent/evaluations...`：运行指标、黄金用例和离线回归报告。
 
 前端开发服务器会把 `/api` 代理到 `http://127.0.0.1:8000`。启动前后端后，可以直接在画布底部的 Page Agent 中输入“在这里添加一个按钮”“把页面改名为订单中心”或“用现有组件做一个登录页面”，检查 Diff 后应用修改。
 
@@ -143,7 +153,7 @@ OPENAI_MODEL=deepseek-v4.1-flash
 
 也可以使用 `AGENT_MODEL_API_KEY`、`AGENT_MODEL_BASE_URL`、`AGENT_MODEL_NAME` 覆盖对应配置。修改配置后需要重启后端。`GET /api/health` 会返回当前模型名称；需要强制离线演示时设置 `AGENT_MODEL_PROVIDER=fake`。
 
-为避免复杂页面或校验返工无限消耗额度，真实模型默认限制单次 Agent 运行最多 24 次模型调用、80,000 Token（以服务端返回的 `usage` 为准）。可通过 `AGENT_MODEL_MAX_CALLS_PER_RUN` 和 `AGENT_MODEL_MAX_TOTAL_TOKENS_PER_RUN` 调整；设为 `0` 可关闭对应限制。系统中的组件清单、预设、设计 Token、样式规则和当前页面会一次性预装到模型上下文，执行 Agent 不再重复探索这些信息，提交后的 Patch 也统一由确定性 Gate 校验。
+为避免复杂页面或校验返工无限消耗额度，真实模型默认限制单次 Agent 运行最多 24 次模型调用、80,000 Token（以服务端返回的 `usage` 为准），并设置 300 秒总运行超时和 1 次瞬时错误重试。可通过 `AGENT_RUN_TIMEOUT_SECONDS`、`AGENT_MODEL_MAX_RETRIES` 和 `AGENT_MODEL_RETRY_BACKOFF_SECONDS` 调整；重试仍计入调用和 Token 预算。系统中的组件清单、预设、设计 Token、样式规则和当前页面会一次性预装到模型上下文，执行 Agent 不再重复探索这些信息，提交后的 Patch 也统一由确定性 Gate 校验。
 
 ### MySQL 与 Redis
 
@@ -256,7 +266,7 @@ $env:BASE_URL="http://127.0.0.1:5173"
 npm run test:e2e
 ```
 
-端到端测试覆盖拖入组件、属性编辑、撤销、重做、页面快照、Design Token、预设同步、组件工坊 CodePatch、沙箱构建预览、Agent Patch 和登录页生成。
+端到端测试覆盖拖入组件、属性编辑、撤销、重做、页面快照、Design Token、预设同步、组件工坊 CodePatch、沙箱构建预览、Agent Patch、登录页生成、记忆管理、Agent 压缩以及离线评测。
 
 ## Agent 评测
 

@@ -8,6 +8,11 @@ from pydantic import Field
 
 from app.schemas.page import ContractModel, PageDocument, ValidationIssue
 from app.schemas.patch import PagePatch, PatchDiff
+from app.schemas.changeset import (
+    AgentChangeSet,
+    AgentResourceSummary,
+    ChangeSetResourceDraft,
+)
 
 
 class AgentRunStatus(StrEnum):
@@ -50,6 +55,7 @@ class AgentModelCall(ContractModel):
         "executor",
         "reviewer",
         "component",
+        "memory",
         "unknown",
     ]
     stage: str
@@ -58,9 +64,11 @@ class AgentModelCall(ContractModel):
     task_id: str | None = None
     attempt: int | None = Field(default=None, ge=1)
     round_index: int = Field(default=1, ge=1)
+    retry_index: int = Field(default=0, ge=0)
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
     total_tokens: int | None = Field(default=None, ge=0)
+    error_code: str | None = None
 
 
 class AgentTokenUsage(ContractModel):
@@ -81,6 +89,9 @@ class AgentContext(ContractModel):
     assets: list[AgentAssetSummary] = Field(default_factory=list)
     previous_issues: list[ValidationIssue] = Field(default_factory=list)
     memories: list[AgentMemorySummary] = Field(default_factory=list)
+    pending_resources: list[AgentResourceSummary] = Field(
+        default_factory=list
+    )
 
 
 class AgentTaskSpec(ContractModel):
@@ -92,6 +103,9 @@ class AgentTaskSpec(ContractModel):
     target_node_ids: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
     max_attempts: int = Field(default=3, ge=1, le=4)
+    artifact_kinds: list[
+        Literal["page", "component", "script", "api"]
+    ] = Field(default_factory=lambda: ["page"], max_length=4)
 
 
 class AgentPlan(ContractModel):
@@ -110,6 +124,10 @@ class AgentTaskExecution(ContractModel):
     status: Literal["completed", "blocked"] = "completed"
     summary: str = Field(min_length=1, max_length=500)
     patch: PagePatch | None = None
+    resource_drafts: list[ChangeSetResourceDraft] = Field(
+        default_factory=list,
+        max_length=3,
+    )
     tool_rounds: int = Field(default=0, ge=0, exclude=True)
 
 
@@ -157,6 +175,7 @@ class AgentRunResult(ContractModel):
     plan: AgentPlan | None = None
     patch: PagePatch | None = None
     patches: list[PagePatch] = Field(default_factory=list)
+    change_set: AgentChangeSet | None = None
     diff: PatchDiff | None = None
     candidate_revision: str | None = None
     validation_issues: list[ValidationIssue] = Field(default_factory=list)
@@ -172,6 +191,8 @@ class AgentRunResult(ContractModel):
     assets: list[AgentAssetSummary] = Field(default_factory=list)
     id_mappings: dict[str, str] = Field(default_factory=dict)
     error: str | None = None
+    error_code: str | None = None
+    duration_ms: int | None = Field(default=None, ge=0)
 
 
 class AgentRunCheckpoint(ContractModel):
@@ -183,6 +204,9 @@ class AgentRunCheckpoint(ContractModel):
     working_page: PageDocument | None = None
     task_progress: list[AgentTaskProgress] = Field(default_factory=list)
     accepted_patches: list[PagePatch] = Field(default_factory=list)
+    accepted_resources: list[ChangeSetResourceDraft] = Field(
+        default_factory=list
+    )
     reviews: list[AgentTaskReview] = Field(default_factory=list)
     replan_count: int = 0
     repair_attempts: int = 0
@@ -191,6 +215,7 @@ class AgentRunCheckpoint(ContractModel):
     model_calls: list[AgentModelCall] = Field(default_factory=list)
     trace: list[AgentTraceStep] = Field(default_factory=list)
     error: str | None = None
+    error_code: str | None = None
 
 
 class AgentRunRecord(ContractModel):
@@ -227,3 +252,46 @@ class AgentRunControlResult(ContractModel):
     run_id: str
     status: str
     message: str = ""
+
+
+class AgentRunInsight(ContractModel):
+    id: str
+    page_id: str | None = None
+    instruction: str
+    status: str
+    model_calls: int = 0
+    total_tokens: int | None = None
+    duration_ms: int | None = None
+    error: str | None = None
+    error_code: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class AgentInsights(ContractModel):
+    total_runs: int = 0
+    awaiting_confirmation: int = 0
+    applied: int = 0
+    failed: int = 0
+    cancelled: int = 0
+    applied_rate: float = 0
+    total_model_calls: int = 0
+    reported_model_calls: int = 0
+    total_tokens: int | None = None
+    average_tokens_per_run: float | None = None
+    average_duration_ms: float | None = None
+    recent_runs: list[AgentRunInsight] = Field(default_factory=list)
+
+
+class AgentEvaluationReportView(ContractModel):
+    id: str
+    model: str
+    mode: str
+    report: dict[str, Any]
+    created_at: datetime
+
+
+class AgentEvaluationCaseSummary(ContractModel):
+    id: str
+    category: str
+    instruction: str

@@ -4,6 +4,7 @@ import {
   evaluateExpression,
   evaluateValue,
   filterMockRows,
+  getValueAtPath,
   matchesCondition,
   setValueAtPath,
 } from "./expression";
@@ -23,8 +24,10 @@ describe("runtime expressions", () => {
     const state: Record<string, unknown> = {};
 
     expect(setValueAtPath(state, "filters.query", "订单")).toBe(true);
+    expect(getValueAtPath(state, "filters.query")).toBe("订单");
     expect(state).toEqual({ filters: { query: "订单" } });
     expect(setValueAtPath(state, "__proto__.polluted", true)).toBe(false);
+    expect(getValueAtPath(state, "__proto__.polluted")).toBeUndefined();
   });
 
   it("evaluates conditions using resolved values", () => {

@@ -17,7 +17,10 @@ import {
   generateAgentPatchStream,
   signalAgentPageChanged,
 } from "@/agent/agentApi";
+import { countActions } from "@/behavior/actions";
+import AgentOperations from "@/components/AgentOperations.vue";
 import AgentStudio from "@/components/AgentStudio.vue";
+import BehaviorEditor from "@/components/BehaviorEditor.vue";
 import ComponentStudio from "@/components/ComponentStudio.vue";
 import DesignTokenPanel from "@/components/DesignTokenPanel.vue";
 import IntegrationStudio from "@/components/IntegrationStudio.vue";
@@ -59,6 +62,7 @@ import { usePageRuntime } from "@/runtime/usePageRuntime";
 import type { AgentRunResult } from "@/types/agent";
 import type { CustomComponentManifest } from "@/types/component";
 import type {
+  ActionSpec,
   ApiOperationSpec,
   ComponentManifest,
   ComponentNode,
@@ -96,6 +100,8 @@ const {
   moveExistingSibling,
   updateNodeProp,
   updateNodeDisplayName,
+  setNodeEvent,
+  removeNodeEvent,
   updateNodeStyle,
   updateNodeSize,
   detachPreset,
@@ -146,6 +152,7 @@ const presetModal = ref<{
 const resizeHandlePosition = ref<{ left: number; top: number } | null>(null);
 const resizing = ref(false);
 const agentOpen = ref(false);
+const agentOperationsOpen = ref(false);
 const agentBusy = ref(false);
 const agentResult = ref<AgentRunResult | null>(null);
 const agentError = ref("");
@@ -217,7 +224,11 @@ const selectedAgentLabel = computed(
     `${getNodeTypeLabel(selectedNode.value)} / ${selectedNode.value.id}`,
 );
 const eventCount = computed(
-  () => Object.values(page.value.behaviors.events).flat().length,
+  () =>
+    Object.values(page.value.behaviors.events).reduce(
+      (total, actions) => total + countActions(actions),
+      0,
+    ),
 );
 const bindingCount = computed(
   () => Object.keys(page.value.behaviors.bindings ?? {}).length,
@@ -372,6 +383,18 @@ function updateProperty(property: ComponentProp, value: unknown): void {
 
 function updateSelectedDisplayName(value: string): void {
   updateNodeDisplayName(selectedNode.value.id, value);
+}
+
+function updateSelectedEvent(
+  eventName: string,
+  actions: ActionSpec[],
+  label: string,
+): void {
+  setNodeEvent(selectedNode.value.id, eventName, actions, label);
+}
+
+function removeSelectedEvent(eventName: string): void {
+  removeNodeEvent(selectedNode.value.id, eventName);
 }
 
 function updateSelectedStyle(
@@ -1373,6 +1396,14 @@ watch(page, scheduleCloudSave, { deep: true });
               代码与接口
             </button>
 
+            <button
+              class="snapshot-toggle"
+              type="button"
+              @click="agentOperationsOpen = true"
+            >
+              Agent 记忆与评测
+            </button>
+
             <div v-if="snapshotOpen" class="snapshot-popover">
               <div class="snapshot-popover__heading">
                 <strong>云端版本</strong>
@@ -1561,29 +1592,18 @@ watch(page, scheduleCloudSave, { deep: true });
         <section class="inspector-block">
           <div class="block-heading">
             <h3>事件与动作</h3>
-            <span>{{ selectedEvents.length }} 项</span>
+            <span>{{ selectedEvents.length }} 个事件</span>
           </div>
 
-          <div v-if="selectedEvents.length" class="event-list">
-            <article
-              v-for="event in selectedEvents"
-              :key="event.key"
-              class="event-item"
-            >
-              <div>
-                <code>{{ event.eventName }}</code>
-                <span>{{ event.actions.length }} 个动作</span>
-              </div>
-              <div class="event-actions">
-                <span v-for="action in event.actions" :key="action.type">
-                  {{ action.type }}
-                </span>
-              </div>
-            </article>
-          </div>
-          <p v-else class="empty-block">
-            尚未绑定事件。切换到运行视图后，可以从执行日志观察其他组件的动作。
-          </p>
+          <BehaviorEditor
+            :events="selectedEvents"
+            :supported-events="selectedManifest?.events ?? []"
+            :scripts="scriptModules"
+            :api-operations="apiOperations"
+            :disabled="viewMode !== 'edit'"
+            @set-event="updateSelectedEvent"
+            @remove-event="removeSelectedEvent"
+          />
         </section>
 
         <section class="inspector-block runtime-log-section">
@@ -1658,6 +1678,11 @@ watch(page, scheduleCloudSave, { deep: true });
       v-if="integrationStudioOpen"
       @close="integrationStudioOpen = false"
       @changed="refreshIntegrationRuntime"
+    />
+
+    <AgentOperations
+      v-if="agentOperationsOpen"
+      @close="agentOperationsOpen = false"
     />
 
     <NodeContextMenu

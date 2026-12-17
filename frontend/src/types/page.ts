@@ -147,7 +147,8 @@ export type ActionType =
   | "navigate"
   | "showToast"
   | "openModal"
-  | "sequence";
+  | "sequence"
+  | "condition";
 
 export interface ActionSpec {
   type: ActionType;

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from app.services.component_registry import (
@@ -16,6 +17,15 @@ from app.workspace_repository import WorkspaceRepository
 
 
 _repository: WorkspaceRepository | None = None
+
+
+@dataclass(frozen=True)
+class RuntimeAssetCatalog:
+    components: dict[str, dict[str, Any]]
+    component_versions: dict[tuple[str, str], dict[str, Any]]
+    presets: dict[str, dict[str, Any]]
+    script_versions: set[tuple[str, str]]
+    api_versions: set[tuple[str, str]]
 
 
 def configure_asset_repository(
@@ -207,6 +217,41 @@ def runtime_api_operations() -> list[ApiOperationView]:
     if repo is None:
         return []
     return repo.list_api_operation_views()
+
+
+def runtime_asset_catalog(
+    repository: WorkspaceRepository | None = None,
+) -> RuntimeAssetCatalog:
+    repo = repository or _repository
+    components = runtime_components(repo)
+    component_versions = runtime_component_versions(repo)
+    presets = {
+        str(item["id"]): item
+        for item in runtime_presets(repo)
+    }
+    scripts = (
+        repo.list_script_runtime_views()
+        if repo is not None
+        else []
+    )
+    api_operations = (
+        repo.list_api_operation_views()
+        if repo is not None
+        else []
+    )
+    return RuntimeAssetCatalog(
+        components=components,
+        component_versions=component_versions,
+        presets=presets,
+        script_versions={
+            (item.id, item.version)
+            for item in scripts
+        },
+        api_versions={
+            (item.id, item.version)
+            for item in api_operations
+        },
+    )
 
 
 def latest_api_operations() -> list[ApiOperationView]:

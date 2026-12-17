@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
 
 from app.database import (
     AgentCheckpointRecord,
+    AgentAuditRecord,
+    AgentEvaluationReportRecord,
     AgentRunRecord,
     ComponentFileRecord,
     ComponentVersionRecord,
@@ -24,7 +29,17 @@ from app.schemas.integration import (
     ScriptModuleRuntimeView,
     ScriptModuleSummary,
 )
-from app.schemas.page import PageDocument
+from app.schemas.changeset import (
+    ApiResourceDraft,
+    ChangeSetResourceDraft,
+    ChangeSetTransactionResult,
+    ComponentResourceDraft,
+    PreparedChangeSetResource,
+    ScriptResourceDraft,
+)
+from app.schemas.audit import AgentAuditEvent
+from app.schemas.agent import AgentEvaluationReportView
+from app.schemas.page import PageDocument, ValidationIssue
 from app.schemas.workspace import (
     ComponentPresetAsset,
     ComponentVersionItem,
@@ -762,6 +777,185 @@ class WorkspaceRepository:
             ).all()
             return [mapper(record) for record in records]
 
+    def preview_change_set_versions(
+        self,
+        resources: list[PreparedChangeSetResource],
+    ) -> tuple[dict[str, str], list[ValidationIssue]]:
+        drafts = [item.draft for item in resources]
+        with self._database.sessions() as session:
+            return _plan_resource_versions(session, drafts)
+
+    def apply_change_set(
+        self,
+        *,
+        run_id: str,
+        page: PageDocument,
+        expected_revision: str,
+        label: str,
+        resources: list[PreparedChangeSetResource],
+        finalize_page: Callable[
+            [PageDocument, dict[str, str]],
+            tuple[PageDocument | None, list[ValidationIssue]],
+        ],
+    ) -> ChangeSetTransactionResult:
+        previous_revision = expected_revision
+        with self._database.sessions() as session:
+            page_record = session.scalar(
+                select(PageRecord)
+                .where(PageRecord.id == page.id)
+                .with_for_update()
+            )
+            if (
+                page_record is None
+                or page_record.revision != expected_revision
+            ):
+                return ChangeSetTransactionResult(
+                    applied=False,
+                    previous_revision=previous_revision,
+                    issues=[
+                        ValidationIssue(
+                            code="stale_page_revision",
+                            path="pageRevision",
+                            message=(
+                                "页面已被其他操作修改，请重新生成 Agent 修改。"
+                            ),
+                        )
+                    ],
+                )
+
+            versions, version_issues = _plan_resource_versions(
+                session,
+                [item.draft for item in resources],
+            )
+            if version_issues:
+                return ChangeSetTransactionResult(
+                    applied=False,
+                    previous_revision=previous_revision,
+                    issues=version_issues,
+                )
+
+            final_page, final_issues = finalize_page(page, versions)
+            if final_issues or final_page is None:
+                return ChangeSetTransactionResult(
+                    applied=False,
+                    previous_revision=previous_revision,
+                    issues=final_issues
+                    or [
+                        ValidationIssue(
+                            code="changeset_finalize_failed",
+                            path="page",
+                            message="ChangeSet 最终页面生成失败。",
+                        )
+                    ],
+                )
+
+            for prepared in resources:
+                draft = prepared.draft
+                version = versions[draft.key]
+                if isinstance(draft, ComponentResourceDraft):
+                    manifest = draft.manifest_for_version(version)
+                    session.add(
+                        ComponentVersionRecord(
+                            component_id=draft.id,
+                            version=version,
+                            manifest=manifest.model_dump(
+                                mode="json",
+                                by_alias=True,
+                                exclude_none=True,
+                            ),
+                            source_code=next(
+                                (
+                                    item.content
+                                    for item in draft.files
+                                    if item.path == draft.entry_file
+                                ),
+                                None,
+                            ),
+                            compiled=True,
+                            archived=False,
+                        )
+                    )
+                    for item in draft.files:
+                        session.add(
+                            ComponentFileRecord(
+                                component_id=draft.id,
+                                version=version,
+                                path=item.path,
+                                content=item.content,
+                            )
+                        )
+                elif isinstance(draft, ScriptResourceDraft):
+                    session.add(
+                        IntegrationModuleRecord(
+                            module_id=draft.id,
+                            kind="script",
+                            version=version,
+                            title=draft.title,
+                            description=draft.description,
+                            definition={"summary": draft.summary},
+                            source=draft.source,
+                            compiled_source=prepared.compiled_source or "",
+                            archived=False,
+                        )
+                    )
+                else:
+                    definition = draft.model_dump(
+                        mode="json",
+                        by_alias=True,
+                        exclude_none=True,
+                        exclude={
+                            "key",
+                            "kind",
+                            "mode",
+                            "base_version",
+                            "summary",
+                        },
+                    )
+                    definition["version"] = version
+                    definition["summary"] = draft.summary
+                    session.add(
+                        IntegrationModuleRecord(
+                            module_id=draft.id,
+                            kind="api",
+                            version=version,
+                            title=draft.title,
+                            description=draft.description,
+                            definition=definition,
+                            source=None,
+                            compiled_source=None,
+                            archived=False,
+                        )
+                    )
+
+            final_revision = page_revision(final_page)
+            next_version = page_record.version + 1
+            page_record.name = final_page.name
+            page_record.revision = final_revision
+            page_record.version = next_version
+            page_record.document = _dump_page(final_page)
+            session.add(
+                PageVersionRecord(
+                    page_id=final_page.id,
+                    version=next_version,
+                    revision=final_revision,
+                    document=_dump_page(final_page),
+                    label=label,
+                )
+            )
+
+            run_record = session.get(AgentRunRecord, run_id)
+            if run_record is not None:
+                run_record.status = "applied"
+                run_record.error = None
+            session.commit()
+            return ChangeSetTransactionResult(
+                applied=True,
+                previous_revision=previous_revision,
+                revision=final_revision,
+                page=final_page,
+                resource_versions=versions,
+            )
+
     def save_run(
         self,
         run_id: str,
@@ -867,6 +1061,221 @@ class WorkspaceRepository:
                 }
                 for item in records
             ]
+
+    def append_audit_event(
+        self,
+        run_id: str,
+        event: dict[str, Any],
+    ) -> AgentAuditEvent:
+        with self._database.sessions() as session:
+            current = session.scalar(
+                select(func.max(AgentAuditRecord.sequence)).where(
+                    AgentAuditRecord.run_id == run_id
+                )
+            )
+            record = AgentAuditRecord(
+                run_id=run_id,
+                sequence=int(current or 0) + 1,
+                event_type=str(event.get("event_type", "event")),
+                status=str(event.get("status", "completed")),
+                stage=(
+                    str(event["stage"])
+                    if event.get("stage") is not None
+                    else None
+                ),
+                task_id=(
+                    str(event["task_id"])
+                    if event.get("task_id") is not None
+                    else None
+                ),
+                summary=str(event.get("summary", ""))[:2000],
+                payload=dict(event.get("payload") or {}),
+            )
+            session.add(record)
+            session.commit()
+            session.refresh(record)
+            return _audit_view(record)
+
+    def list_audit_events(
+        self,
+        run_id: str,
+        limit: int = 500,
+    ) -> list[AgentAuditEvent]:
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(AgentAuditRecord)
+                .where(AgentAuditRecord.run_id == run_id)
+                .order_by(AgentAuditRecord.sequence.asc())
+                .limit(max(1, min(limit, 2000)))
+            ).all()
+            return [_audit_view(item) for item in records]
+
+    def save_evaluation_report(
+        self,
+        *,
+        model: str,
+        mode: str,
+        report: dict[str, Any],
+    ) -> AgentEvaluationReportView:
+        record = AgentEvaluationReportRecord(
+            id=f"eval_{uuid4().hex}",
+            model=model,
+            mode=mode,
+            report=report,
+        )
+        with self._database.sessions() as session:
+            session.add(record)
+            session.commit()
+            session.refresh(record)
+            return _evaluation_view(record)
+
+    def list_evaluation_reports(
+        self,
+        limit: int = 20,
+    ) -> list[AgentEvaluationReportView]:
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(AgentEvaluationReportRecord)
+                .order_by(AgentEvaluationReportRecord.created_at.desc())
+                .limit(max(1, min(limit, 100)))
+            ).all()
+            return [_evaluation_view(item) for item in records]
+
+
+def _plan_resource_versions(
+    session: Session,
+    drafts: list[ChangeSetResourceDraft],
+) -> tuple[dict[str, str], list[ValidationIssue]]:
+    versions: dict[str, str] = {}
+    issues: list[ValidationIssue] = []
+    keys = [item.key for item in drafts]
+    kinds = [item.kind for item in drafts]
+    if len(keys) != len(set(keys)):
+        issues.append(
+            ValidationIssue(
+                code="duplicate_resource_key",
+                path="resourceDrafts",
+                message="资源草稿 key 必须唯一。",
+            )
+        )
+    if len(kinds) != len(set(kinds)):
+        issues.append(
+            ValidationIssue(
+                code="duplicate_resource_kind",
+                path="resourceDrafts",
+                message="首版 ChangeSet 每种资源最多允许一个草稿。",
+            )
+        )
+
+    for index, draft in enumerate(drafts):
+        path = f"resourceDrafts[{index}]"
+        if isinstance(draft, ComponentResourceDraft):
+            records = session.scalars(
+                select(ComponentVersionRecord)
+                .where(ComponentVersionRecord.component_id == draft.id)
+                .order_by(ComponentVersionRecord.id.desc())
+                .with_for_update()
+            ).all()
+        else:
+            kind = "script" if isinstance(draft, ScriptResourceDraft) else "api"
+            records = session.scalars(
+                select(IntegrationModuleRecord)
+                .where(
+                    IntegrationModuleRecord.module_id == draft.id,
+                    IntegrationModuleRecord.kind == kind,
+                )
+                .order_by(IntegrationModuleRecord.id.desc())
+                .with_for_update()
+            ).all()
+
+        if draft.mode == "create":
+            if records:
+                issues.append(
+                    ValidationIssue(
+                        code="resource_create_conflict",
+                        path=path,
+                        message=(
+                            f"资源 {draft.kind} / {draft.id} 已存在，"
+                            "不能按新建处理。"
+                        ),
+                    )
+                )
+            else:
+                versions[draft.key] = "1.0.0"
+            continue
+
+        if not records:
+            issues.append(
+                ValidationIssue(
+                    code="resource_not_found",
+                    path=path,
+                    message=(
+                        f"待更新资源 {draft.kind} / {draft.id} 不存在。"
+                    ),
+                )
+            )
+            continue
+        latest = records[0]
+        if getattr(latest, "archived", False):
+            issues.append(
+                ValidationIssue(
+                    code="resource_archived",
+                    path=path,
+                    message=(
+                        f"资源 {draft.kind} / {draft.id} 已归档，"
+                        "不能继续更新。"
+                    ),
+                )
+            )
+            continue
+        if latest.version != draft.base_version:
+            issues.append(
+                ValidationIssue(
+                    code="resource_version_conflict",
+                    path=path,
+                    message=(
+                        f"资源 {draft.kind} / {draft.id} 的当前版本为 "
+                        f"{latest.version}，ChangeSet 基于 "
+                        f"{draft.base_version}。"
+                    ),
+                )
+            )
+            continue
+        versions[draft.key] = _next_patch_version(latest.version)
+
+    return versions, issues
+
+
+def _next_patch_version(version: str) -> str:
+    major, minor, patch = (int(part) for part in version.split("."))
+    return f"{major}.{minor}.{patch + 1}"
+
+
+def _audit_view(record: AgentAuditRecord) -> AgentAuditEvent:
+    return AgentAuditEvent(
+        id=record.id,
+        run_id=record.run_id,
+        sequence=record.sequence,
+        event_type=record.event_type,
+        status=record.status,
+        stage=record.stage,
+        task_id=record.task_id,
+        summary=record.summary,
+        payload=record.payload,
+        created_at=record.created_at,
+    )
+
+
+def _evaluation_view(
+    record: AgentEvaluationReportRecord,
+) -> AgentEvaluationReportView:
+    return AgentEvaluationReportView(
+        id=record.id,
+        model=record.model,
+        mode=record.mode,
+        report=record.report,
+        created_at=record.created_at,
+    )
 
 
 def _dump_page(page: PageDocument) -> dict[str, Any]:

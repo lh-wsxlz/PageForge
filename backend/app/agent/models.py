@@ -12,6 +12,7 @@ from app.schemas.agent import (
     AgentTaskExecution,
     AgentTaskSpec,
 )
+from app.schemas.changeset import ScriptResourceDraft
 from app.schemas.component import (
     CodePatchRequest,
     ComponentFilePatch,
@@ -22,13 +23,47 @@ from app.schemas.integration import (
     ApiOperationSaveRequest,
     ScriptModuleSaveRequest,
 )
+from app.schemas.memory import (
+    MemoryCompressionProposal,
+    MemoryView,
+)
 from app.schemas.page import ComponentNode, PageDocument, ValidationIssue
 from app.schemas.patch import PagePatch, PatchDiff
 from app.services.component_registry import load_component_manifests
+from app.services.live_assets import runtime_script_modules
 
 
 class AgentModelError(Exception):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "model_error",
+        retryable: bool = False,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+        self.retry_after = retry_after
+
+
+class AgentBudgetError(AgentModelError):
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            code="budget_exhausted",
+            retryable=False,
+        )
+
+
+class AgentTimeoutError(AgentModelError):
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            code="run_timeout",
+            retryable=False,
+        )
 
 
 class AgentCancelledError(Exception):
@@ -96,6 +131,11 @@ class AgentModel(Protocol):
         existing: ApiOperationSaveRequest | None = None,
     ) -> ApiOperationSaveRequest: ...
 
+    def compress_memories(
+        self,
+        candidates: list[MemoryView],
+    ) -> MemoryCompressionProposal: ...
+
 
 def _find_node(node: ComponentNode, node_id: str) -> ComponentNode | None:
     if node.id == node_id:
@@ -116,6 +156,37 @@ class FakeAgentModel:
         cancel_check: ControlCheck | None = None,
     ) -> AgentPlan:
         instruction = context.instruction.casefold()
+        if any(
+            word in instruction
+            for word in ("校验脚本", "添加脚本", "validation script")
+        ):
+            return AgentPlan(
+                intent="addValidationScript",
+                summary="为查询按钮创建校验脚本并绑定到点击事件。",
+                target_node_id="search_button",
+                target_position="after",
+                goal=context.instruction,
+                tasks=[
+                    AgentTaskSpec(
+                        id="add-validation-script",
+                        title="添加查询校验脚本",
+                        objective=(
+                            "创建受控校验脚本草稿，并让查询按钮事件引用"
+                            "该草稿的精确版本。"
+                        ),
+                        target_node_ids=["search_button"],
+                        acceptance_criteria=[
+                            "页面和脚本作为同一 ChangeSet 提交",
+                            "脚本草稿被按钮事件实际引用",
+                        ],
+                        artifact_kinds=["page", "script"],
+                    )
+                ],
+                final_acceptance_criteria=[
+                    "脚本编译通过且确认后分配精确版本"
+                ],
+            )
+
         if any(word in instruction for word in ("登录页", "登录页面", "login page")):
             return AgentPlan(
                 intent="createLoginPage",
@@ -211,6 +282,12 @@ class FakeAgentModel:
                 task_id=task.id,
                 summary=f"已确认任务“{task.title}”对应的页面状态。",
             )
+        if plan.intent == "addValidationScript":
+            return self._validation_script_execution(
+                context,
+                task,
+                working_page,
+            )
         execution_context = context.model_copy(
             update={
                 "page": working_page,
@@ -222,6 +299,67 @@ class FakeAgentModel:
             task_id=task.id,
             summary=f"已完成任务“{task.title}”。",
             patch=patch,
+        )
+
+    def _validation_script_execution(
+        self,
+        context: AgentContext,
+        task: AgentTaskSpec,
+        working_page: PageDocument,
+    ) -> AgentTaskExecution:
+        existing = next(
+            (
+                item
+                for item in runtime_script_modules()
+                if item.id == "script.query-validation"
+            ),
+            None,
+        )
+        key = "query_validation"
+        patch = PagePatch.model_validate(
+            {
+                "patchVersion": 1,
+                "baseRevision": context.base_revision,
+                "summary": "查询按钮执行校验脚本",
+                "operations": [
+                    {
+                        "op": "setEvent",
+                        "nodeId": "search_button",
+                        "event": "click",
+                        "actions": [
+                            {
+                                "type": "runScript",
+                                "params": {
+                                    "scriptId": "script.query-validation",
+                                    "scriptVersion": f"draft:{key}",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        draft = ScriptResourceDraft(
+            key=key,
+            id="script.query-validation",
+            mode="update" if existing else "create",
+            base_version=existing.version if existing else None,
+            summary="生成查询条件校验脚本。",
+            title="查询条件校验",
+            description="校验搜索输入并返回规范化结果。",
+            source="""export async function run(
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const query = String(input.query ?? "").trim();
+  return { ok: query.length > 0, query };
+}
+""",
+        )
+        return AgentTaskExecution(
+            task_id=task.id,
+            summary="已创建脚本草稿并更新查询按钮事件。",
+            patch=patch,
+            resource_drafts=[draft],
         )
 
     def review_task(
@@ -763,4 +901,24 @@ withDefaults(
             method="POST" if is_login else "GET",
             path="/api/auth/login" if is_login else "/api/example",
             auth_mode="cookie" if is_login else "none",
+        )
+
+    def compress_memories(
+        self,
+        candidates: list[MemoryView],
+    ) -> MemoryCompressionProposal:
+        selected = candidates[:40]
+        if len(selected) < 2:
+            raise AgentModelError("可压缩的任务经验不足两条。")
+        fragments = [
+            " ".join(item.content.split())[:160]
+            for item in selected
+        ]
+        summary = (
+            f"历史任务经验压缩（{len(selected)} 条）："
+            + "；".join(fragments)
+        )[:4000]
+        return MemoryCompressionProposal(
+            summary=summary,
+            source_ids=[item.id for item in selected],
         )

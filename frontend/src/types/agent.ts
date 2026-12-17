@@ -69,6 +69,7 @@ export interface AgentTaskSpec {
   targetNodeIds: string[];
   acceptanceCriteria: string[];
   maxAttempts: number;
+  artifactKinds?: Array<"page" | "component" | "script" | "api">;
 }
 
 export interface AgentTaskProgress {
@@ -112,6 +113,7 @@ export type AgentModelRole =
   | "executor"
   | "reviewer"
   | "component"
+  | "memory"
   | "unknown";
 
 export interface AgentModelCall {
@@ -123,9 +125,11 @@ export interface AgentModelCall {
   taskId?: string;
   attempt?: number;
   roundIndex: number;
+  retryIndex?: number;
   inputTokens?: number | null;
   outputTokens?: number | null;
   totalTokens?: number | null;
+  errorCode?: string | null;
 }
 
 export interface AgentTokenUsage {
@@ -143,6 +147,49 @@ export interface AgentAssetSummary {
   description: string;
 }
 
+export interface ChangeSetResourceDraft {
+  key: string;
+  kind: "component" | "script" | "api";
+  id: string;
+  mode: "create" | "update";
+  baseVersion?: string | null;
+  summary: string;
+  title: string;
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface AgentChangeSet {
+  changeSetVersion: 1;
+  baseRevision: string;
+  summary: string;
+  pagePatches: PagePatch[];
+  resourceDrafts: ChangeSetResourceDraft[];
+}
+
+export interface ChangeSetResourcePreview {
+  key: string;
+  kind: "component" | "script" | "api";
+  id: string;
+  mode: "create" | "update";
+  baseVersion?: string | null;
+  plannedVersion?: string | null;
+  title: string;
+  summary: string;
+  valid: boolean;
+  issues: ValidationIssue[];
+}
+
+export interface AgentChangeSetPreview {
+  runId: string;
+  baseRevision: string;
+  summary: string;
+  resources: ChangeSetResourcePreview[];
+  pagePatchCount: number;
+  valid: boolean;
+  issues: ValidationIssue[];
+}
+
 export interface AgentRunResult {
   status: "awaiting_confirmation" | "failed" | "cancelled";
   baseRevision: string;
@@ -150,6 +197,7 @@ export interface AgentRunResult {
   plan?: AgentPlan;
   patch?: PagePatch;
   patches: PagePatch[];
+  changeSet?: AgentChangeSet;
   diff?: PatchDiff;
   candidateRevision?: string;
   validationIssues: ValidationIssue[];
@@ -165,6 +213,8 @@ export interface AgentRunResult {
   assets: AgentAssetSummary[];
   idMappings: Record<string, string>;
   error?: string;
+  errorCode?: string;
+  durationMs?: number;
 }
 
 export type AgentStreamEvent =
@@ -181,4 +231,61 @@ export interface PatchApplyResult {
   page?: PageDocument;
   diff?: PatchDiff;
   idMappings: Record<string, string>;
+  resourceVersions?: Record<string, string>;
+}
+
+export interface AgentAuditEvent {
+  id: number;
+  runId: string;
+  sequence: number;
+  eventType: string;
+  status: string;
+  stage?: string | null;
+  taskId?: string | null;
+  summary: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AgentRunInsight {
+  id: string;
+  pageId?: string | null;
+  instruction: string;
+  status: string;
+  modelCalls: number;
+  totalTokens?: number | null;
+  durationMs?: number | null;
+  error?: string | null;
+  errorCode?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentInsights {
+  totalRuns: number;
+  awaitingConfirmation: number;
+  applied: number;
+  failed: number;
+  cancelled: number;
+  appliedRate: number;
+  totalModelCalls: number;
+  reportedModelCalls: number;
+  totalTokens?: number | null;
+  averageTokensPerRun?: number | null;
+  averageDurationMs?: number | null;
+  recentRuns: AgentRunInsight[];
+}
+
+export interface AgentEvaluationReport {
+  id: string;
+  model: string;
+  mode: string;
+  report: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AgentEvaluationCase {
+  id: string;
+  category: string;
+  instruction: string;
 }

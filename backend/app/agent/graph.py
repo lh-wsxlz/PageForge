@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Iterator
 from inspect import signature
 from typing import Any, TypedDict
@@ -12,8 +13,11 @@ from app.agent.models import (
     AgentInterruptedError,
     AgentModel,
     AgentModelError,
+    AgentTimeoutError,
     ControlCheck,
 )
+from app.agent.audit import AuditSink, capture_audit, emit_audit_event
+from app.agent.runtime import runtime_timeout_guard
 from app.agent.usage import (
     ModelUsageCapture,
     capture_model_usage,
@@ -38,8 +42,19 @@ from app.schemas.agent import (
     AgentTaskSpec,
     AgentTraceStep,
 )
+from app.schemas.changeset import (
+    AgentChangeSet,
+    AgentResourceSummary,
+    ChangeSetResourceDraft,
+)
 from app.schemas.page import ComponentNode, PageDocument, ValidationIssue
 from app.schemas.patch import PagePatch, PatchApplyResult, PatchDiff
+from app.services.changeset import (
+    build_overlay_catalog,
+    compile_resource_drafts,
+    merge_resource_drafts,
+    validate_draft_usage,
+)
 from app.services.live_assets import (
     runtime_tokens,
     search_runtime_components,
@@ -75,6 +90,7 @@ class AgentGraphState(TypedDict, total=False):
     current_id_mappings: dict[str, str]
     current_review: AgentReviewDecision | None
     accepted_patches: list[PagePatch]
+    accepted_resources: list[ChangeSetResourceDraft]
     reviews: list[AgentTaskReview]
     id_mappings: dict[str, str]
     validation_issues: list[ValidationIssue]
@@ -85,6 +101,7 @@ class AgentGraphState(TypedDict, total=False):
     next_action: str
     status: str
     error: str | None
+    error_code: str | None
     trace: list[AgentTraceStep]
     state_version: int
     cancel_check: ControlCheck | None
@@ -161,6 +178,7 @@ def _cancel_state(
         message="收到停止请求，已丢弃当前未提交结果。",
         state_status="cancelled",
         error="运行已取消。",
+        error_code="cancelled",
     )
 
 
@@ -211,6 +229,7 @@ def _page_changed_state(
         agent="coordinator",
         state_status="cancelled",
         error=error,
+        error_code="page_changed",
     )
 
 
@@ -451,20 +470,22 @@ def _gate_issues(
     execution: AgentTaskExecution,
     working_page: PageDocument,
     applier: PagePatchApplier,
+    accepted_resources: list[ChangeSetResourceDraft] | None = None,
 ) -> tuple[
     list[ValidationIssue],
     PageDocument | None,
     PatchDiff | None,
     PatchApplyResult | None,
 ]:
+    existing_resources = list(accepted_resources or [])
     if task.kind != "mutation":
-        if execution.patch is not None:
+        if execution.patch is not None or execution.resource_drafts:
             return (
                 [
                     ValidationIssue(
                         code="unexpected_mutation",
                         path="patch",
-                        message="只读或验证任务不能提交页面修改。",
+                        message="只读或验证任务不能提交页面或资源修改。",
                     )
                 ],
                 None,
@@ -500,9 +521,69 @@ def _gate_issues(
             None,
         )
 
-    result = applier.apply(working_page, execution.patch)
+    merged_resources, merge_issues = merge_resource_drafts(
+        existing_resources,
+        execution.resource_drafts,
+    )
+    if merge_issues:
+        return merge_issues, None, None, None
+
+    declared_resources = {
+        kind
+        for kind in task.artifact_kinds
+        if kind != "page"
+    }
+    submitted_resources = {
+        item.kind for item in execution.resource_drafts
+    }
+    missing_drafts = sorted(declared_resources - submitted_resources)
+    if missing_drafts:
+        return (
+            [
+                ValidationIssue(
+                    code="missing_resource_draft",
+                    path="resourceDrafts",
+                    message=(
+                        "任务声明了资源产物但没有提交对应草稿："
+                        + "、".join(missing_drafts)
+                        + "。"
+                    ),
+                )
+            ],
+            None,
+            None,
+            None,
+        )
+
+    compiled, compile_issues = compile_resource_drafts(
+        execution.resource_drafts
+    )
+    if compile_issues:
+        return compile_issues, None, None, None
+    if len(compiled) != len(execution.resource_drafts):
+        return (
+            [
+                ValidationIssue(
+                    code="resource_compilation_incomplete",
+                    path="resourceDrafts",
+                    message="资源草稿未能全部通过编译校验。",
+                )
+            ],
+            None,
+            None,
+            None,
+        )
+
+    catalog = build_overlay_catalog(merged_resources)
+    result = applier.apply(working_page, execution.patch, catalog)
     if not result.applied:
         return result.issues, None, None, result
+    usage_issues = validate_draft_usage(
+        result.page,
+        execution.resource_drafts,
+    )
+    if usage_issues:
+        return usage_issues, result.page, result.diff, result
     if result.diff is None or not _has_diff(result.diff):
         return (
             [
@@ -517,6 +598,55 @@ def _gate_issues(
             result,
         )
     return [], result.page, result.diff, result
+
+
+def _resource_summaries(
+    drafts: list[ChangeSetResourceDraft],
+) -> list[AgentResourceSummary]:
+    summaries: list[AgentResourceSummary] = []
+    for item in drafts:
+        contract: dict[str, Any] = {}
+        if item.kind == "component":
+            manifest = item.manifest_for_version("0.0.0")
+            contract = {
+                "props": [
+                    prop.model_dump(
+                        mode="json",
+                        by_alias=True,
+                        exclude_none=True,
+                    )
+                    for prop in manifest.props
+                ],
+                "events": manifest.events,
+                "acceptsChildren": manifest.accepts_children,
+                "entryFile": manifest.entry_file,
+            }
+        elif item.kind == "script":
+            contract = {
+                "runtime": "export async function run(input): Promise<unknown>"
+            }
+        else:
+            contract = {
+                "method": item.method,
+                "path": item.path,
+                "authMode": item.auth_mode,
+                "responseMode": item.response_mode,
+                "timeoutMs": item.timeout_ms,
+            }
+        summaries.append(
+            AgentResourceSummary(
+                key=item.key,
+                kind=item.kind,
+                id=item.id,
+                mode=item.mode,
+                base_version=item.base_version,
+                title=getattr(item, "title", item.id),
+                summary=item.summary,
+                reference=f"draft:{item.key}",
+                contract=contract,
+            )
+        )
+    return summaries
 
 
 def _has_diff(diff: PatchDiff) -> bool:
@@ -697,6 +827,7 @@ def build_agent_graph(
             current_id_mappings={},
             current_review=None,
             accepted_patches=[],
+            accepted_resources=[],
             reviews=[],
             id_mappings={},
             validation_issues=[],
@@ -707,6 +838,7 @@ def build_agent_graph(
             next_action="",
             state_status="running",
             error=None,
+            error_code=None,
         )
 
     def build_context(state: AgentGraphState) -> AgentGraphState:
@@ -807,6 +939,7 @@ def build_agent_graph(
                 agent="planner",
                 state_status="failed",
                 error=str(error),
+                error_code=getattr(error, "code", "model_error"),
             )
         return _commit(
             state,
@@ -836,6 +969,7 @@ def build_agent_graph(
                 message=str(error),
                 state_status="failed",
                 error=str(error),
+                error_code=getattr(error, "code", "model_error"),
             )
         progress = _merge_progress(
             plan,
@@ -981,6 +1115,9 @@ def build_agent_graph(
                 "original_page": state["original_page"],
                 "base_revision": page_revision(working_page),
                 "page_tree": _page_tree(working_page.root),
+                "pending_resources": _resource_summaries(
+                    state.get("accepted_resources", [])
+                ),
             }
         )
         try:
@@ -1022,6 +1159,7 @@ def build_agent_graph(
                 task_id=task.id,
                 state_status="failed",
                 error=str(error),
+                error_code=getattr(error, "code", "model_error"),
             )
         if execution.task_id != task.id:
             error = (
@@ -1086,6 +1224,7 @@ def build_agent_graph(
             execution,
             state["working_page"],
             applier,
+            state.get("accepted_resources", []),
         )
         mappings = (
             apply_result.id_mappings
@@ -1175,7 +1314,12 @@ def build_agent_graph(
                 review = _review_with_model(
                     model,
                     context=state["context"].model_copy(
-                        update={"page": state["working_page"]}
+                        update={
+                            "page": state["working_page"],
+                            "pending_resources": _resource_summaries(
+                                state.get("accepted_resources", [])
+                            ),
+                        }
                     ),
                     plan=state["plan"],
                     task=task,
@@ -1208,6 +1352,7 @@ def build_agent_graph(
                 task_id=task.id,
                 state_status="failed",
                 error=str(error),
+                error_code=getattr(error, "code", "model_error"),
             )
         record = _task_review(task, item.attempts, review)
         return _commit(
@@ -1249,6 +1394,10 @@ def build_agent_graph(
             accepted = list(state.get("accepted_patches", []))
             if execution.patch is not None:
                 accepted.append(execution.patch)
+            accepted_resources = [
+                *state.get("accepted_resources", []),
+                *execution.resource_drafts,
+            ]
             mappings = {
                 **state.get("id_mappings", {}),
                 **state.get("current_id_mappings", {}),
@@ -1274,6 +1423,7 @@ def build_agent_graph(
                     else state["working_page"]
                 ),
                 accepted_patches=accepted,
+                accepted_resources=accepted_resources,
                 id_mappings=mappings,
                 task_progress=progress,
                 current_execution=None,
@@ -1440,6 +1590,7 @@ def build_agent_graph(
                 agent="planner",
                 state_status="failed",
                 error=str(error),
+                error_code=getattr(error, "code", "model_error"),
             )
 
         prefix = f"r{next_count}-"
@@ -1475,6 +1626,7 @@ def build_agent_graph(
                 agent="planner",
                 state_status="failed",
                 error=str(error),
+                error_code=getattr(error, "code", "model_error"),
             )
         retained_progress = [
             item
@@ -1535,7 +1687,12 @@ def build_agent_graph(
                 error=error,
             )
 
-        validation = page_validator.validate(state["working_page"])
+        accepted_resources = state.get("accepted_resources", [])
+        catalog = build_overlay_catalog(accepted_resources)
+        validation = page_validator.validate(
+            state["working_page"],
+            catalog,
+        )
         if not validation.valid:
             return _commit(
                 state,
@@ -1546,6 +1703,21 @@ def build_agent_graph(
                 validation_issues=validation.issues,
                 state_status="failed",
                 error="最终页面没有通过整页校验。",
+            )
+        unused_resources = validate_draft_usage(
+            state["working_page"],
+            accepted_resources,
+        )
+        if unused_resources:
+            return _commit(
+                state,
+                node="final_validation",
+                status="error",
+                message="存在没有被最终页面引用的资源草稿。",
+                agent="validator",
+                validation_issues=unused_resources,
+                state_status="failed",
+                error="存在没有被最终页面引用的资源草稿。",
             )
         patches = state.get("accepted_patches", [])
         if not patches:
@@ -1713,8 +1885,11 @@ class AgentRunService:
         self,
         model: AgentModel,
         memory_provider: MemoryProvider | None = None,
+        *,
+        max_run_seconds: float = 300.0,
     ) -> None:
         self._graph = build_agent_graph(model, memory_provider)
+        self._max_run_seconds = max(5.0, max_run_seconds)
 
     def run(
         self,
@@ -1724,18 +1899,68 @@ class AgentRunService:
         checkpoint_hook: CheckpointHook | None = None,
         control_provider: ControlProvider | None = None,
         interrupt_check: ControlCheck | None = None,
+        audit_hook: AuditSink | None = None,
+        timeout_seconds: float | None = None,
     ) -> AgentRunResult:
-        with capture_model_usage() as usage:
-            state = self._invoke(
-                request,
-                run_id=run_id,
-                cancel_check=None,
-                interrupt_check=interrupt_check,
-                checkpoint_hook=checkpoint_hook,
-                control_provider=control_provider,
-                model_calls=usage.calls,
-            )
-        return self._result_from_state(state, usage.calls)
+        started = time.perf_counter()
+        timeout_check = _deadline_check(
+            timeout_seconds or self._max_run_seconds
+        )
+        _emit_with_sink(
+            audit_hook,
+            "run_started",
+            status="running",
+            summary="Agent 运行开始。",
+            payload={"runId": run_id},
+        )
+        try:
+            with (
+                capture_model_usage() as usage,
+                runtime_timeout_guard(timeout_check),
+                capture_audit(audit_hook),
+            ):
+                state = self._invoke(
+                    request,
+                    run_id=run_id,
+                    cancel_check=None,
+                    interrupt_check=interrupt_check,
+                    checkpoint_hook=checkpoint_hook,
+                    control_provider=control_provider,
+                    model_calls=usage.calls,
+                    audit_hook=audit_hook,
+                )
+        except AgentTimeoutError as error:
+            state = _runtime_failed_state({}, error)
+            usage = ModelUsageCapture()
+        result = self._result_from_state(state, usage.calls).model_copy(
+            update={
+                "duration_ms": round(
+                    (time.perf_counter() - started) * 1000
+                )
+            }
+        )
+        _emit_with_sink(
+            audit_hook,
+            "run_finished",
+            status=result.status.value,
+            summary=(
+                result.error
+                or f"Agent 运行结束，状态：{result.status.value}。"
+            ),
+            payload={
+                "runId": run_id,
+                "durationMs": result.duration_ms,
+                "modelCalls": result.token_usage.model_calls,
+                "totalTokens": result.token_usage.total_tokens,
+                "patchCount": len(result.patches),
+                "resourceCount": len(
+                    result.change_set.resource_drafts
+                    if result.change_set
+                    else []
+                ),
+            },
+        )
+        return result
 
     def stream(
         self,
@@ -1746,7 +1971,20 @@ class AgentRunService:
         interrupt_check: ControlCheck | None = None,
         checkpoint_hook: CheckpointHook | None = None,
         control_provider: ControlProvider | None = None,
+        audit_hook: AuditSink | None = None,
+        timeout_seconds: float | None = None,
     ) -> Iterator[tuple[str, AgentTraceStep | AgentRunResult]]:
+        started = time.perf_counter()
+        timeout_check = _deadline_check(
+            timeout_seconds or self._max_run_seconds
+        )
+        _emit_with_sink(
+            audit_hook,
+            "run_started",
+            status="running",
+            summary="Agent 流式运行开始。",
+            payload={"runId": run_id},
+        )
         initial: AgentGraphState = {
             "request": request,
             "run_id": run_id,
@@ -1765,9 +2003,38 @@ class AgentRunService:
             try:
                 # Keep the context local to one graph advance so SSE yields
                 # cannot resume the generator in a different Context.
-                with capture_model_usage(usage):
+                with (
+                    capture_model_usage(usage),
+                    runtime_timeout_guard(timeout_check),
+                    capture_audit(audit_hook),
+                ):
                     chunk = next(updates)
             except StopIteration:
+                break
+            except AgentTimeoutError as error:
+                state = _runtime_failed_state(state, error)
+                if checkpoint_hook is not None:
+                    checkpoint_hook(
+                        self._checkpoint_from_state(
+                            state,
+                            usage.calls,
+                        )
+                    )
+                trace = _trace(
+                    state,
+                    "run_timeout",
+                    "error",
+                    str(error),
+                )[-1]
+                state["trace"] = [*state.get("trace", []), trace]
+                _emit_with_sink(
+                    audit_hook,
+                    "runtime_limit",
+                    status="failed",
+                    summary=str(error),
+                    payload={"errorCode": "run_timeout"},
+                )
+                yield "trace", trace
                 break
             for update in chunk.values():
                 if not isinstance(update, dict):
@@ -1783,8 +2050,32 @@ class AgentRunService:
                 trace = update.get("trace")
                 if trace:
                     _log_trace_step(run_id, trace[-1])
+                    _audit_trace(audit_hook, trace[-1])
                     yield "trace", trace[-1]
-        yield "result", self._result_from_state(state, usage.calls)
+        result = self._result_from_state(state, usage.calls).model_copy(
+            update={
+                "duration_ms": round(
+                    (time.perf_counter() - started) * 1000
+                )
+            }
+        )
+        _emit_with_sink(
+            audit_hook,
+            "run_finished",
+            status=result.status.value,
+            summary=(
+                result.error
+                or f"Agent 运行结束，状态：{result.status.value}。"
+            ),
+            payload={
+                "runId": run_id,
+                "durationMs": result.duration_ms,
+                "modelCalls": result.token_usage.model_calls,
+                "totalTokens": result.token_usage.total_tokens,
+                "patchCount": len(result.patches),
+            },
+        )
+        yield "result", result
 
     def _invoke(
         self,
@@ -1796,6 +2087,7 @@ class AgentRunService:
         checkpoint_hook: CheckpointHook | None,
         control_provider: ControlProvider | None,
         model_calls: list[AgentModelCall] | None = None,
+        audit_hook: AuditSink | None = None,
     ) -> AgentGraphState:
         initial: AgentGraphState = {
             "request": request,
@@ -1815,6 +2107,7 @@ class AgentRunService:
                 trace = update.get("trace")
                 if trace:
                     _log_trace_step(run_id, trace[-1])
+                    _audit_trace(audit_hook, trace[-1])
                 if checkpoint_hook is not None:
                     checkpoint_hook(
                         self._checkpoint_from_state(
@@ -1839,6 +2132,7 @@ class AgentRunService:
             working_page=state.get("working_page"),
             task_progress=state.get("task_progress", []),
             accepted_patches=state.get("accepted_patches", []),
+            accepted_resources=state.get("accepted_resources", []),
             reviews=state.get("reviews", []),
             replan_count=state.get("replan_count", 0),
             repair_attempts=state.get("repair_attempts", 0),
@@ -1847,6 +2141,7 @@ class AgentRunService:
             model_calls=calls,
             trace=state.get("trace", []),
             error=state.get("error"),
+            error_code=state.get("error_code"),
         )
 
     @staticmethod
@@ -1861,11 +2156,27 @@ class AgentRunService:
         except ValueError:
             status = AgentRunStatus.FAILED
         patches = state.get("accepted_patches", [])
+        resources = state.get("accepted_resources", [])
         working_page = state.get("working_page")
         validation_issues = (
             state.get("validation_issues", [])
             if status != AgentRunStatus.AWAITING_CONFIRMATION
             else []
+        )
+        change_set = (
+            AgentChangeSet(
+                base_revision=state["base_revision"],
+                summary=(
+                    state.get("plan").summary
+                    if state.get("plan")
+                    else patches[0].summary
+                )[:500],
+                page_patches=patches,
+                resource_drafts=resources,
+            )
+            if status == AgentRunStatus.AWAITING_CONFIRMATION
+            and patches
+            else None
         )
         return AgentRunResult(
             status=status,
@@ -1874,6 +2185,7 @@ class AgentRunService:
             plan=state.get("plan"),
             patch=patches[0] if len(patches) == 1 else None,
             patches=patches,
+            change_set=change_set,
             diff=(
                 state.get("final_diff")
                 if status == AgentRunStatus.AWAITING_CONFIRMATION
@@ -1902,6 +2214,7 @@ class AgentRunService:
             ),
             id_mappings=state.get("id_mappings", {}),
             error=state.get("error"),
+            error_code=state.get("error_code"),
         )
 
 
@@ -1918,3 +2231,63 @@ def _log_trace_step(
         step.task_id or "-",
         step.message,
     )
+
+
+def _deadline_check(seconds: float) -> ControlCheck:
+    deadline = time.monotonic() + max(1.0, seconds)
+    return lambda: time.monotonic() >= deadline
+
+
+def _emit_with_sink(
+    sink: AuditSink | None,
+    event_type: str,
+    *,
+    status: str,
+    summary: str,
+    stage: str | None = None,
+    task_id: str | None = None,
+    payload: dict[str, Any] | None = None,
+) -> None:
+    if sink is None:
+        return
+    with capture_audit(sink):
+        emit_audit_event(
+            event_type,
+            status=status,
+            summary=summary,
+            stage=stage,
+            task_id=task_id,
+            payload=payload,
+        )
+
+
+def _audit_trace(
+    sink: AuditSink | None,
+    step: AgentTraceStep,
+) -> None:
+    _emit_with_sink(
+        sink,
+        "graph_step",
+        status="error" if step.status == "error" else "completed",
+        summary=step.message,
+        stage=step.node,
+        task_id=step.task_id,
+        payload={
+            "node": step.node,
+            "agent": step.agent,
+            "traceStatus": step.status,
+        },
+    )
+
+
+def _runtime_failed_state(
+    state: AgentGraphState,
+    error: AgentTimeoutError,
+) -> AgentGraphState:
+    return {
+        **state,
+        "status": "failed",
+        "error": str(error),
+        "error_code": error.code,
+        "state_version": state.get("state_version", 0) + 1,
+    }

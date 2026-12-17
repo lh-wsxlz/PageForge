@@ -1,4 +1,9 @@
 import type {
+  AgentAuditEvent,
+  AgentChangeSetPreview,
+  AgentEvaluationCase,
+  AgentEvaluationReport,
+  AgentInsights,
   AgentRunResult,
   AgentStreamEvent,
   AgentTraceStep,
@@ -8,6 +13,21 @@ import type {
 import type { PageDocument } from "@/types/page";
 
 const apiBase = (import.meta.env.VITE_API_BASE ?? "").replace(/\/$/, "");
+
+async function getJson<T>(path: string): Promise<T> {
+  const response = await fetch(`${apiBase}${path}`);
+  const body = (await response.json().catch(() => null)) as
+    | { detail?: unknown }
+    | null;
+  if (!response.ok) {
+    const detail =
+      typeof body?.detail === "string"
+        ? body.detail
+        : `Agent API 请求失败（${response.status}）`;
+    throw new Error(detail);
+  }
+  return body as T;
+}
 
 async function postJson<T>(path: string, payload: unknown): Promise<T> {
   const response = await fetch(`${apiBase}${path}`, {
@@ -206,4 +226,39 @@ export function applyPagePatch(
     page,
     patch,
   });
+}
+
+export function getAgentChangeSetPreview(
+  runId: string,
+): Promise<AgentChangeSetPreview> {
+  return getJson<AgentChangeSetPreview>(
+    `/api/agent/runs/${encodeURIComponent(runId)}/changeset`,
+  );
+}
+
+export function getAgentAuditEvents(
+  runId: string,
+): Promise<AgentAuditEvent[]> {
+  return getJson<AgentAuditEvent[]>(
+    `/api/agent/runs/${encodeURIComponent(runId)}/audit`,
+  );
+}
+
+export function getAgentInsights(): Promise<AgentInsights> {
+  return getJson<AgentInsights>("/api/agent/insights");
+}
+
+export function getAgentEvaluationCases(): Promise<AgentEvaluationCase[]> {
+  return getJson<AgentEvaluationCase[]>("/api/agent/evaluations/cases");
+}
+
+export function getAgentEvaluationReports(): Promise<AgentEvaluationReport[]> {
+  return getJson<AgentEvaluationReport[]>("/api/agent/evaluations");
+}
+
+export function runOfflineAgentEvaluation(): Promise<AgentEvaluationReport> {
+  return postJson<AgentEvaluationReport>(
+    "/api/agent/evaluations/offline",
+    {},
+  );
 }

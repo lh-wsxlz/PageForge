@@ -206,6 +206,7 @@ class ActionType(StrEnum):
     SHOW_TOAST = "showToast"
     OPEN_MODAL = "openModal"
     SEQUENCE = "sequence"
+    CONDITION = "condition"
 
 
 class ActionSpec(ContractModel):

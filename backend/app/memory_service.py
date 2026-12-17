@@ -11,7 +11,9 @@ from app.database import Database, MemoryRecord, utcnow
 from app.schemas.agent import AgentRunResult
 from app.schemas.memory import (
     MemoryCompressionResult,
+    MemoryCompressionSource,
     MemoryKind,
+    MemorySource,
     MemoryView,
 )
 
@@ -27,6 +29,8 @@ class MemoryService:
         content: str,
         importance: int = 2,
         ttl_days: int | None = None,
+        source: MemorySource = "user",
+        pinned: bool = False,
     ) -> MemoryView:
         normalized = " ".join(content.split())
         fingerprint = _fingerprint(kind, normalized)
@@ -44,6 +48,8 @@ class MemoryService:
                     kind=kind,
                     content=normalized,
                     fingerprint=fingerprint,
+                    source=source,
+                    pinned=pinned,
                     importance=max(1, min(5, importance)),
                     expires_at=(
                         now + timedelta(days=ttl_days)
@@ -98,6 +104,7 @@ class MemoryService:
                 ]
                 records.sort(
                     key=lambda record: (
+                        record.pinned,
                         len(
                             query_chars
                             & set(record.content.casefold())
@@ -115,6 +122,7 @@ class MemoryService:
                 selected = sorted(
                     records,
                     key=lambda record: (
+                        record.pinned,
                         record.importance,
                         record.hits,
                         record.updated_at,
@@ -130,6 +138,7 @@ class MemoryService:
                 select(MemoryRecord)
                 .where(MemoryRecord.project_id == project_id)
                 .order_by(
+                    MemoryRecord.pinned.desc(),
                     MemoryRecord.importance.desc(),
                     MemoryRecord.updated_at.desc(),
                 )
@@ -144,6 +153,158 @@ class MemoryService:
             session.delete(record)
             session.commit()
             return True
+
+    def update(
+        self,
+        memory_id: int,
+        changes: dict[str, object],
+    ) -> MemoryView | None:
+        with self._database.sessions() as session:
+            record = session.get(MemoryRecord, memory_id)
+            if record is None:
+                return None
+            normalized_content = record.content
+            next_kind = record.kind
+            if "content" in changes and changes["content"] is not None:
+                normalized_content = " ".join(
+                    str(changes["content"]).split()
+                )
+            if "kind" in changes and changes["kind"] is not None:
+                next_kind = str(changes["kind"])
+            if normalized_content != record.content or next_kind != record.kind:
+                fingerprint = _fingerprint(
+                    next_kind,
+                    normalized_content,
+                )
+                duplicate = session.scalar(
+                    select(MemoryRecord).where(
+                        MemoryRecord.project_id == record.project_id,
+                        MemoryRecord.fingerprint == fingerprint,
+                        MemoryRecord.id != record.id,
+                    )
+                )
+                if duplicate is not None:
+                    raise ValueError("已存在相同内容的记忆。")
+                record.content = normalized_content
+                record.kind = next_kind
+                record.fingerprint = fingerprint
+            if "importance" in changes and changes["importance"] is not None:
+                record.importance = max(
+                    1,
+                    min(5, int(changes["importance"])),
+                )
+            if "pinned" in changes and changes["pinned"] is not None:
+                record.pinned = bool(changes["pinned"])
+            if "ttl_days" in changes:
+                raw_ttl = changes["ttl_days"]
+                record.expires_at = (
+                    utcnow() + timedelta(days=int(raw_ttl))
+                    if raw_ttl is not None
+                    else None
+                )
+            record.updated_at = utcnow()
+            session.commit()
+            session.refresh(record)
+            return _view(record)
+
+    def agent_compression_candidates(
+        self,
+        project_id: str,
+    ) -> list[MemoryView]:
+        self.cleanup_expired(project_id)
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(MemoryRecord)
+                .where(
+                    MemoryRecord.project_id == project_id,
+                    MemoryRecord.kind == "task_summary",
+                    MemoryRecord.source == "agent",
+                    MemoryRecord.pinned.is_(False),
+                )
+                .order_by(
+                    MemoryRecord.importance.desc(),
+                    MemoryRecord.updated_at.desc(),
+                )
+                .limit(100)
+            ).all()
+            return [_view(record) for record in records]
+
+    def apply_agent_compression(
+        self,
+        project_id: str,
+        summary: str,
+        sources: list[MemoryCompressionSource],
+    ) -> MemoryCompressionResult:
+        normalized_summary = " ".join(summary.split())
+        if not normalized_summary:
+            raise ValueError("压缩摘要不能为空。")
+        source_ids = [item.id for item in sources]
+        if len(source_ids) != len(set(source_ids)):
+            raise ValueError("压缩来源包含重复记忆。")
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(MemoryRecord).where(
+                    MemoryRecord.project_id == project_id,
+                    MemoryRecord.id.in_(source_ids),
+                )
+            ).all()
+            by_id = {record.id: record for record in records}
+            if len(by_id) != len(source_ids):
+                raise ValueError("部分待压缩记忆已不存在，请重新生成预览。")
+            for source in sources:
+                record = by_id[source.id]
+                if (
+                    record.kind != "task_summary"
+                    or record.source != "agent"
+                    or record.pinned
+                ):
+                    raise ValueError("Agent 只能压缩未固定的 Agent 任务经验。")
+                if not _same_timestamp(
+                    record.updated_at,
+                    source.updated_at,
+                ):
+                    raise ValueError(
+                        "压缩预览期间记忆已被修改，请重新生成预览。"
+                    )
+            fingerprint = _fingerprint("compressed", normalized_summary)
+            existing = session.scalar(
+                select(MemoryRecord).where(
+                    MemoryRecord.project_id == project_id,
+                    MemoryRecord.fingerprint == fingerprint,
+                )
+            )
+            if existing is None:
+                session.add(
+                    MemoryRecord(
+                        project_id=project_id,
+                        kind="compressed",
+                        content=normalized_summary,
+                        fingerprint=fingerprint,
+                        source="agent",
+                        pinned=False,
+                        importance=max(
+                            2,
+                            min(
+                                5,
+                                max(
+                                    record.importance
+                                    for record in records
+                                ),
+                            ),
+                        ),
+                    )
+                )
+            else:
+                existing.content = normalized_summary
+                existing.updated_at = utcnow()
+            for record in records:
+                session.delete(record)
+            session.commit()
+        return MemoryCompressionResult(
+            compressed=len(source_ids),
+            remaining=self._count_all(project_id),
+            deleted_expired=0,
+        )
 
     def cleanup_expired(self, project_id: str | None = None) -> int:
         statement = delete(MemoryRecord).where(
@@ -174,6 +335,8 @@ class MemoryService:
                 .where(
                     MemoryRecord.project_id == project_id,
                     MemoryRecord.kind == "task_summary",
+                    MemoryRecord.source == "agent",
+                    MemoryRecord.pinned.is_(False),
                 )
                 .order_by(
                     MemoryRecord.importance.desc(),
@@ -216,6 +379,8 @@ class MemoryService:
                             kind="compressed",
                             content=compressed_content,
                             fingerprint=fingerprint,
+                            source="agent",
+                            pinned=False,
                             importance=min(
                                 record.importance for record in kept
                             ),
@@ -263,6 +428,7 @@ class MemoryService:
             kind="task_summary",
             content=f"任务：{instruction[:300]}；结果：{summary[:300]}{detail}",
             importance=2,
+            source="agent",
         )
         lowered = instruction.casefold()
         if any(
@@ -274,6 +440,7 @@ class MemoryService:
                 kind="preference",
                 content=instruction[:1000],
                 importance=5,
+                source="agent",
             )
 
     def _count_all(self, project_id: str) -> int:
@@ -300,9 +467,19 @@ def _view(record: MemoryRecord) -> MemoryView:
         project_id=record.project_id,
         kind=record.kind,
         content=record.content,
+        source=record.source or "user",
+        pinned=bool(record.pinned),
         importance=record.importance,
         hits=record.hits,
         created_at=record.created_at,
         updated_at=record.updated_at,
         expires_at=record.expires_at,
     )
+
+
+def _same_timestamp(left: object, right: object) -> bool:
+    if not hasattr(left, "timestamp") or not hasattr(right, "timestamp"):
+        return left == right
+    return abs(
+        left.timestamp() - right.timestamp()  # type: ignore[union-attr]
+    ) < 0.001

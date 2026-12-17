@@ -1,0 +1,132 @@
+{
+  "schemaVersion": 1,
+  "expressionSyntax": "$state.path 或 $event.path",
+  "actions": [
+    {
+      "type": "setState",
+      "title": "更新页面状态",
+      "description": "写入、切换、累加或追加页面状态。值可使用 $state.x 或 $event.x 表达式。",
+      "defaultParams": {
+        "path": "",
+        "mode": "set",
+        "value": ""
+      }
+    },
+    {
+      "type": "request",
+      "title": "调用接口",
+      "description": "调用带精确版本的接口操作，并把结果写入页面状态。",
+      "defaultParams": {
+        "operationId": "",
+        "operationVersion": "",
+        "resultPath": "requestResult",
+        "loadingPath": "",
+        "errorPath": ""
+      }
+    },
+    {
+      "type": "runScript",
+      "title": "运行脚本",
+      "description": "在隔离沙箱中运行带精确版本的脚本模块。",
+      "defaultParams": {
+        "scriptId": "",
+        "scriptVersion": "",
+        "input": {},
+        "resultPath": "scriptResult",
+        "loadingPath": "",
+        "errorPath": ""
+      }
+    },
+    {
+      "type": "navigate",
+      "title": "页面跳转",
+      "description": "导航到指定路径或目标页面。",
+      "defaultParams": {
+        "to": "/"
+      }
+    },
+    {
+      "type": "showToast",
+      "title": "显示提示",
+      "description": "在页面底部显示短暂提示消息。",
+      "defaultParams": {
+        "message": "操作成功"
+      }
+    },
+    {
+      "type": "openModal",
+      "title": "打开弹窗",
+      "description": "显示包含标题和正文的提示弹窗。",
+      "defaultParams": {
+        "title": "提示",
+        "message": ""
+      }
+    },
+    {
+      "type": "sequence",
+      "title": "顺序动作",
+      "description": "按顺序执行多个动作，前一个失败后停止。",
+      "defaultParams": {
+        "actions": []
+      }
+    },
+    {
+      "type": "condition",
+      "title": "条件分支",
+      "description": "根据状态或事件数据选择执行 then 或 else 动作链。",
+      "defaultParams": {
+        "condition": {
+          "operator": "truthy",
+          "left": "",
+          "right": ""
+        },
+        "then": [],
+        "else": []
+      }
+    }
+  ],
+  "stateModes": [
+    {
+      "value": "set",
+      "label": "设为指定值"
+    },
+    {
+      "value": "toggle",
+      "label": "布尔值取反"
+    },
+    {
+      "value": "increment",
+      "label": "数值累加"
+    },
+    {
+      "value": "append",
+      "label": "追加到数组"
+    }
+  ],
+  "conditionOperators": [
+    {
+      "value": "equals",
+      "label": "等于"
+    },
+    {
+      "value": "notEquals",
+      "label": "不等于"
+    },
+    {
+      "value": "truthy",
+      "label": "为真"
+    },
+    {
+      "value": "falsy",
+      "label": "为假"
+    },
+    {
+      "value": "greaterThan",
+      "label": "大于"
+    },
+    {
+      "value": "lessThan",
+      "label": "小于"
+    }
+  ]
+}

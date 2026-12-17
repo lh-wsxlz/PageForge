@@ -6,6 +6,7 @@ import {
   getPresetById,
 } from "@/registry/components";
 import type { ComponentNode, PageDocument } from "@/types/page";
+import type { ActionSpec } from "@/types/page";
 
 import { migratePageDocument } from "./pageMigration";
 import {
@@ -129,6 +130,7 @@ export function usePageEditor(source: PageDocument) {
 
   let autosaveTimer: number | undefined;
   let lastPropertyEdit = { key: "", at: 0 };
+  let lastBehaviorEdit = { key: "", at: 0 };
 
   const canUndo = computed(() => past.value.length > 0);
   const canRedo = computed(() => future.value.length > 0);
@@ -204,6 +206,7 @@ export function usePageEditor(source: PageDocument) {
     future.value.push({ label: entry.label, page: clone(page.value) });
     page.value = clone(entry.page);
     lastPropertyEdit = { key: "", at: 0 };
+    lastBehaviorEdit = { key: "", at: 0 };
   }
 
   function redo(): void {
@@ -214,6 +217,7 @@ export function usePageEditor(source: PageDocument) {
     past.value.push({ label: entry.label, page: clone(page.value) });
     page.value = clone(entry.page);
     lastPropertyEdit = { key: "", at: 0 };
+    lastBehaviorEdit = { key: "", at: 0 };
   }
 
   function addComponent(
@@ -369,6 +373,60 @@ export function usePageEditor(source: PageDocument) {
     }
     pushHistory("重命名实例", before);
     recordSnapshot("重命名实例");
+    return true;
+  }
+
+  function setNodeEvent(
+    nodeId: string,
+    eventName: string,
+    actions: ActionSpec[],
+    label = "编辑事件动作",
+  ): boolean {
+    const node = findNode(page.value.root, nodeId);
+    const normalizedEvent = eventName.trim();
+    if (!node || !normalizedEvent) {
+      return false;
+    }
+    const key = `${nodeId}.${normalizedEvent}`;
+    const current = page.value.behaviors.events[key];
+    if (
+      JSON.stringify(current ?? []) === JSON.stringify(actions)
+    ) {
+      return false;
+    }
+
+    const now = Date.now();
+    const editKey = `${key}`;
+    const startsNewHistoryStep =
+      lastBehaviorEdit.key !== editKey ||
+      now - lastBehaviorEdit.at > 900;
+    const before = startsNewHistoryStep ? clone(page.value) : null;
+
+    page.value.behaviors.events[key] = clone(actions);
+    future.value = [];
+    if (before) {
+      pushHistory(label, before);
+      recordSnapshot(label);
+    }
+    lastBehaviorEdit = { key: editKey, at: now };
+    return true;
+  }
+
+  function removeNodeEvent(
+    nodeId: string,
+    eventName: string,
+    label = "删除事件绑定",
+  ): boolean {
+    const key = `${nodeId}.${eventName}`;
+    if (!(key in page.value.behaviors.events)) {
+      return false;
+    }
+    const before = clone(page.value);
+    delete page.value.behaviors.events[key];
+    pushHistory(label, before);
+    recordSnapshot(label);
+    future.value = [];
+    lastBehaviorEdit = { key: "", at: 0 };
     return true;
   }
 
@@ -667,6 +725,8 @@ export function usePageEditor(source: PageDocument) {
     moveExistingSibling,
     updateNodeProp,
     updateNodeDisplayName,
+    setNodeEvent,
+    removeNodeEvent,
     updateNodeStyle,
     updateNodeSize,
     detachPreset,

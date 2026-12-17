@@ -227,7 +227,7 @@ function cell(row: Record<string, unknown>, key: unknown): string {
 
 function handleClick(): void {
   if (props.interactive) {
-    if (componentName.value === "Button") {
+    if ((registeredManifest.value?.events ?? []).includes("click")) {
       emit("runtimeEvent", props.node.id, "click", {}, props.scope);
     }
     return;
@@ -244,6 +244,74 @@ function handleInput(event: Event): void {
     value,
     target: { value },
   }, props.scope);
+}
+
+function inputPayload(event: Event): Record<string, unknown> {
+  const value = (event.target as HTMLInputElement).value ?? "";
+  return {
+    value,
+    target: { value },
+  };
+}
+
+function handleFocus(event: FocusEvent): void {
+  if (!props.interactive || componentName.value !== "Input") {
+    return;
+  }
+  emit(
+    "runtimeEvent",
+    props.node.id,
+    "focus",
+    inputPayload(event),
+    props.scope,
+  );
+}
+
+function handleBlur(event: FocusEvent): void {
+  if (!props.interactive || componentName.value !== "Input") {
+    return;
+  }
+  emit(
+    "runtimeEvent",
+    props.node.id,
+    "blur",
+    inputPayload(event),
+    props.scope,
+  );
+}
+
+function handleRowClick(
+  event: MouseEvent,
+  row: Record<string, unknown>,
+  index: number,
+): void {
+  if (!props.interactive) {
+    return;
+  }
+  event.stopPropagation();
+  emit(
+    "runtimeEvent",
+    props.node.id,
+    "rowClick",
+    { row, index },
+    props.scope,
+  );
+}
+
+function handleMediaEvent(
+  eventName: "load" | "error",
+  event: Event,
+): void {
+  if (!props.interactive) {
+    return;
+  }
+  emit(
+    "runtimeEvent",
+    props.node.id,
+    eventName,
+    { target: event.target },
+    props.scope,
+  );
 }
 
 function handleContextMenu(event: MouseEvent): void {
@@ -264,6 +332,8 @@ function handleContextMenu(event: MouseEvent): void {
     :draggable="editable && node.componentId !== 'layout.page'"
     @click.stop="handleClick"
     @input.stop="handleInput"
+    @focus="handleFocus"
+    @blur="handleBlur"
     @dragstart.stop="emit('dragStart', $event, node.id)"
     @dragover.stop.prevent="emit('dragOver', $event, node.id)"
     @drop.stop.prevent="emit('drop', $event, node.id)"
@@ -291,6 +361,8 @@ function handleContextMenu(event: MouseEvent): void {
         v-if="resolvedProps.src"
         :src="String(resolvedProps.src)"
         :alt="String(resolvedProps.alt ?? '')"
+        @load="handleMediaEvent('load', $event)"
+        @error="handleMediaEvent('error', $event)"
       />
       <div v-else class="node__image-placeholder">IMAGE</div>
     </template>
@@ -305,7 +377,11 @@ function handleContextMenu(event: MouseEvent): void {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(row, index) in tableRows" :key="index">
+          <tr
+            v-for="(row, index) in tableRows"
+            :key="index"
+            @click="handleRowClick($event, row, index)"
+          >
             <td
               v-for="column in tableColumns"
               :key="String(column.key)"

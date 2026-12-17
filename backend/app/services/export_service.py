@@ -107,6 +107,7 @@ class ProjectExportService:
             "runtime/apiRuntime.ts": "src/runtime/apiRuntime.ts",
             "runtime/scriptRuntime.ts": "src/runtime/scriptRuntime.ts",
             "runtime/usePageRuntime.ts": "src/runtime/usePageRuntime.ts",
+            "behavior/actions.ts": "src/behavior/actions.ts",
             "styles/pageStyle.ts": "src/styles/pageStyle.ts",
             "registry/components.ts": "src/registry/components.ts",
             "components/NodeView.vue": "src/components/NodeView.vue",
@@ -125,6 +126,9 @@ class ProjectExportService:
         files[".env.example"] = _EXPORT_ENV_EXAMPLE
         files["contracts/components.json"] = (
             CONTRACTS_SOURCE / "components.json"
+        ).read_text(encoding="utf-8")
+        files["contracts/actions.json"] = (
+            CONTRACTS_SOURCE / "actions.json"
         ).read_text(encoding="utf-8")
         for manifest, component_files in custom_components:
             base = f"src/custom/{manifest.id}/{manifest.version}"

@@ -67,6 +67,12 @@ class SetNodeDisplayNameOperation(ContractModel):
     display_name: str | None = Field(default=None, max_length=80)
 
 
+class SetComponentVersionOperation(ContractModel):
+    op: Literal["setComponentVersion"]
+    node_id: str = Field(min_length=1)
+    component_version: str = Field(min_length=1)
+
+
 class SetBindingOperation(ContractModel):
     op: Literal["setBinding"]
     node_id: str = Field(min_length=1)
@@ -115,6 +121,7 @@ PatchOperation = Annotated[
     | UpdateNodePropsOperation
     | UpdateNodeStyleOperation
     | SetNodeDisplayNameOperation
+    | SetComponentVersionOperation
     | SetBindingOperation
     | SetEventOperation
     | SetConditionOperation

@@ -27,7 +27,7 @@
       "description": "用于组织一组相关内容的通用容器。",
       "category": "layout",
       "acceptsChildren": true,
-      "events": [],
+      "events": ["click"],
       "props": [
         {
           "name": "padding",
@@ -45,7 +45,7 @@
       "description": "将子组件按水平方向排列。",
       "category": "layout",
       "acceptsChildren": true,
-      "events": [],
+      "events": ["click"],
       "props": [
         {
           "name": "gap",
@@ -70,7 +70,7 @@
       "description": "将子组件按垂直方向排列。",
       "category": "layout",
       "acceptsChildren": true,
-      "events": [],
+      "events": ["click"],
       "props": [
         {
           "name": "gap",
@@ -88,7 +88,7 @@
       "description": "带标题和内容区域的内容卡片。",
       "category": "content",
       "acceptsChildren": true,
-      "events": [],
+      "events": ["click"],
       "props": [
         {
           "name": "title",
@@ -112,7 +112,7 @@
       "description": "显示标题、正文或辅助说明。",
       "category": "content",
       "acceptsChildren": false,
-      "events": [],
+      "events": ["click"],
       "props": [
         {
           "name": "text",
@@ -199,7 +199,7 @@
       "description": "展示图片资源。",
       "category": "media",
       "acceptsChildren": false,
-      "events": ["load", "error"],
+      "events": ["click", "load", "error"],
       "props": [
         {
           "name": "src",
@@ -223,7 +223,7 @@
       "description": "显示状态或分类标签。",
       "category": "content",
       "acceptsChildren": false,
-      "events": [],
+      "events": ["click"],
       "props": [
         {
           "name": "text",
@@ -248,7 +248,7 @@
       "description": "按列展示结构化数据。",
       "category": "data",
       "acceptsChildren": false,
-      "events": ["rowClick"],
+      "events": ["click", "rowClick"],
       "props": [
         {
           "name": "columns",

@@ -104,6 +104,17 @@ export function setValueAtPath(
   return true;
 }
 
+export function getValueAtPath(
+  source: Record<string, unknown>,
+  path: string,
+): unknown {
+  const parts = path.split(".").filter(Boolean);
+  if (!parts.length || parts.some((part) => blockedPathSegments.has(part))) {
+    return undefined;
+  }
+  return readPath(source, parts);
+}
+
 export function matchesCondition(
   condition: ConditionSpec,
   scope: ExpressionScope,

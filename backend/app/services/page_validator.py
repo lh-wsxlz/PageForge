@@ -9,6 +9,7 @@ from app.schemas.page import (
     ActionSpec,
     ActionType,
     ComponentNode,
+    ConditionSpec,
     PageDocument,
     ValidationIssue,
     ValidationResult,
@@ -17,11 +18,8 @@ from app.services.component_registry import (
     load_component_manifests,
 )
 from app.services.live_assets import (
-    runtime_api_operations,
-    runtime_component_versions,
-    runtime_components,
-    runtime_presets,
-    runtime_script_modules,
+    RuntimeAssetCatalog,
+    runtime_asset_catalog,
 )
 
 
@@ -31,27 +29,31 @@ def walk_nodes(node: ComponentNode, path: str = "root") -> Iterator[tuple[str, C
         yield from walk_nodes(child, f"{path}.children[{index}]")
 
 
+def _valid_state_path(value: str) -> bool:
+    parts = value.strip().split(".")
+    return bool(parts) and all(
+        part and part not in {"__proto__", "constructor", "prototype"}
+        for part in parts
+    )
+
+
 class PageValidator:
     def __init__(self) -> None:
         self._static_manifests = load_component_manifests()
 
-    def validate(self, page: PageDocument) -> ValidationResult:
+    def validate(
+        self,
+        page: PageDocument,
+        catalog: RuntimeAssetCatalog | None = None,
+    ) -> ValidationResult:
         issues: list[ValidationIssue] = []
         nodes: dict[str, ComponentNode] = {}
-        manifests = runtime_components()
-        versioned_manifests = runtime_component_versions()
-        presets = {
-            preset["id"]: preset
-            for preset in runtime_presets()
-        }
-        script_versions = {
-            (item.id, item.version)
-            for item in runtime_script_modules()
-        }
-        api_versions = {
-            (item.id, item.version)
-            for item in runtime_api_operations()
-        }
+        assets = catalog or runtime_asset_catalog()
+        manifests = assets.components
+        versioned_manifests = assets.component_versions
+        presets = assets.presets
+        script_versions = assets.script_versions
+        api_versions = assets.api_versions
 
         if page.target != "vue3":
             issues.append(
@@ -152,7 +154,10 @@ class PageValidator:
                 )
                 continue
 
-            manifest = manifests.get(node.component_id, {})
+            manifest = versioned_manifests.get(
+                (node.component_id, node.component_version),
+                {},
+            )
             prop_names = {
                 prop["name"] for prop in manifest.get("props", [])
             }
@@ -199,7 +204,10 @@ class PageValidator:
                 )
                 continue
 
-            manifest = manifests.get(node.component_id, {})
+            manifest = versioned_manifests.get(
+                (node.component_id, node.component_version),
+                {},
+            )
             if event_name not in manifest.get("events", []):
                 issues.append(
                     ValidationIssue(
@@ -221,7 +229,18 @@ class PageValidator:
         script_versions: set[tuple[str, str]],
         api_versions: set[tuple[str, str]],
         issues: list[ValidationIssue],
+        *,
+        depth: int = 0,
     ) -> None:
+        if depth > 6:
+            issues.append(
+                ValidationIssue(
+                    code="action_nesting_too_deep",
+                    path=path,
+                    message="动作链最多允许嵌套 6 层。",
+                )
+            )
+            return
         for index, action in enumerate(actions):
             self._validate_action(
                 action,
@@ -229,6 +248,7 @@ class PageValidator:
                 script_versions,
                 api_versions,
                 issues,
+                depth=depth,
             )
 
     def _validate_action(
@@ -238,8 +258,46 @@ class PageValidator:
         script_versions: set[tuple[str, str]],
         api_versions: set[tuple[str, str]],
         issues: list[ValidationIssue],
+        *,
+        depth: int,
     ) -> None:
         params = action.params
+        if action.type == ActionType.SET_STATE:
+            path_value = params.get("path")
+            if not isinstance(path_value, str) or not _valid_state_path(
+                path_value
+            ):
+                issues.append(
+                    ValidationIssue(
+                        code="invalid_state_path",
+                        path=f"{path}.params.path",
+                        message="setState 必须提供合法的页面状态路径。",
+                    )
+                )
+            mode = params.get("mode", "set")
+            if not isinstance(mode, str) or mode not in {
+                "set",
+                "toggle",
+                "increment",
+                "append",
+            }:
+                issues.append(
+                    ValidationIssue(
+                        code="unsupported_state_mode",
+                        path=f"{path}.params.mode",
+                        message="setState 的 mode 只能是 set、toggle、increment 或 append。",
+                    )
+                )
+            elif mode != "toggle" and "value" not in params:
+                issues.append(
+                    ValidationIssue(
+                        code="state_value_missing",
+                        path=f"{path}.params.value",
+                        message="该状态更新方式必须提供 value。",
+                    )
+                )
+            return
+
         if action.type == ActionType.RUN_SCRIPT:
             self._validate_module_reference(
                 params,
@@ -249,6 +307,12 @@ class PageValidator:
                 kind="脚本",
                 path=path,
                 issues=issues,
+            )
+            self._validate_optional_state_paths(
+                params,
+                path,
+                ("resultPath", "loadingPath", "errorPath"),
+                issues,
             )
             return
 
@@ -317,17 +381,119 @@ class PageValidator:
                             ),
                         )
                     )
+            self._validate_optional_state_paths(
+                params,
+                path,
+                ("resultPath", "loadingPath", "errorPath"),
+                issues,
+            )
             return
 
-        if action.type != ActionType.SEQUENCE:
+        if action.type == ActionType.NAVIGATE:
+            target = params.get("to", params.get("path"))
+            if not isinstance(target, str) or not target.strip():
+                issues.append(
+                    ValidationIssue(
+                        code="navigate_target_missing",
+                        path=f"{path}.params.to",
+                        message="导航动作必须提供跳转路径。",
+                    )
+                )
             return
-        nested = params.get("actions")
+
+        if action.type == ActionType.SEQUENCE:
+            self._validate_nested_actions(
+                params.get("actions"),
+                f"{path}.params.actions",
+                "invalid_sequence_actions",
+                "顺序动作的 actions 必须是数组。",
+                script_versions,
+                api_versions,
+                issues,
+                depth=depth + 1,
+            )
+            return
+
+        if action.type != ActionType.CONDITION:
+            return
+
+        condition = params.get("condition")
+        try:
+            parsed_condition = ConditionSpec.model_validate(condition)
+        except ValidationError:
+            issues.append(
+                ValidationIssue(
+                    code="invalid_action_condition",
+                    path=f"{path}.params.condition",
+                    message="条件分支必须提供合法的 condition。",
+                )
+            )
+        else:
+            if parsed_condition.operator not in {
+                "equals",
+                "notEquals",
+                "truthy",
+                "falsy",
+                "greaterThan",
+                "lessThan",
+            } or not parsed_condition.left.strip():
+                issues.append(
+                    ValidationIssue(
+                        code="invalid_action_condition",
+                        path=f"{path}.params.condition",
+                        message="条件运算符不受支持，或缺少左侧表达式。",
+                    )
+                )
+
+        self._validate_nested_actions(
+            params.get("then"),
+            f"{path}.params.then",
+            "invalid_condition_branch",
+            "条件动作的 then 必须是动作数组。",
+            script_versions,
+            api_versions,
+            issues,
+            depth=depth + 1,
+        )
+        if "else" in params:
+            self._validate_nested_actions(
+                params.get("else"),
+                f"{path}.params.else",
+                "invalid_condition_branch",
+                "条件动作的 else 必须是动作数组。",
+                script_versions,
+                api_versions,
+                issues,
+                depth=depth + 1,
+            )
+
+    def _validate_nested_actions(
+        self,
+        nested: Any,
+        path: str,
+        missing_code: str,
+        message: str,
+        script_versions: set[tuple[str, str]],
+        api_versions: set[tuple[str, str]],
+        issues: list[ValidationIssue],
+        *,
+        depth: int,
+    ) -> None:
         if not isinstance(nested, list):
             issues.append(
                 ValidationIssue(
-                    code="invalid_sequence_actions",
-                    path=f"{path}.params.actions",
-                    message="顺序动作的 actions 必须是数组。",
+                    code=missing_code,
+                    path=path,
+                    message=message,
+                )
+            )
+            return
+        if depth > 6:
+            issues.append(
+                ValidationIssue(
+                    code="action_nesting_too_deep",
+                    path=path,
+                    message="动作链最多允许嵌套 6 层。",
                 )
             )
             return
@@ -338,18 +504,39 @@ class PageValidator:
                 issues.append(
                     ValidationIssue(
                         code="invalid_nested_action",
-                        path=f"{path}.params.actions[{index}]",
-                        message="嵌套动作不符合 ActionSpec。",
+                            path=f"{path}[{index}]",
+                            message="嵌套动作不符合 ActionSpec。",
                     )
                 )
                 continue
             self._validate_action(
                 parsed,
-                f"{path}.params.actions[{index}]",
+                f"{path}[{index}]",
                 script_versions,
                 api_versions,
                 issues,
+                depth=depth,
             )
+
+    @staticmethod
+    def _validate_optional_state_paths(
+        params: dict[str, Any],
+        path: str,
+        keys: tuple[str, ...],
+        issues: list[ValidationIssue],
+    ) -> None:
+        for key in keys:
+            value = params.get(key)
+            if value is None or value == "":
+                continue
+            if not isinstance(value, str) or not _valid_state_path(value):
+                issues.append(
+                    ValidationIssue(
+                        code="invalid_state_path",
+                        path=f"{path}.params.{key}",
+                        message=f"{key} 必须是合法的页面状态路径。",
+                    )
+                )
 
     @staticmethod
     def _validate_module_reference(

@@ -22,6 +22,7 @@ from app.schemas.patch import (
     PatchDiff,
     RemoveNodeOperation,
     SetBindingOperation,
+    SetComponentVersionOperation,
     SetConditionOperation,
     SetEventOperation,
     SetNodeDisplayNameOperation,
@@ -31,7 +32,10 @@ from app.schemas.patch import (
     UpdateNodePropsOperation,
     UpdateNodeStyleOperation,
 )
-from app.services.live_assets import runtime_components
+from app.services.live_assets import (
+    RuntimeAssetCatalog,
+    runtime_asset_catalog,
+)
 from app.services.page_revision import page_revision
 from app.services.page_validator import PageValidator
 
@@ -92,8 +96,14 @@ class PagePatchApplier:
     def __init__(self) -> None:
         self._validator = PageValidator()
 
-    def apply(self, page: PageDocument, patch: PagePatch) -> PatchApplyResult:
-        manifests = runtime_components()
+    def apply(
+        self,
+        page: PageDocument,
+        patch: PagePatch,
+        catalog: RuntimeAssetCatalog | None = None,
+    ) -> PatchApplyResult:
+        assets = catalog or runtime_asset_catalog()
+        manifests = assets.components
         previous_revision = page_revision(page)
         if patch.base_revision != previous_revision:
             return self._failed(
@@ -120,7 +130,7 @@ class PagePatchApplier:
         except PatchOperationError as error:
             return self._failed(previous_revision, issue=error.issue)
 
-        validation = self._validator.validate(candidate)
+        validation = self._validator.validate(candidate, assets)
         if not validation.valid:
             return PatchApplyResult(
                 applied=False,
@@ -191,6 +201,9 @@ class PagePatchApplier:
         elif isinstance(operation, SetNodeDisplayNameOperation):
             node = self._node(page, operation.node_id, aliases, f"{path}.nodeId")
             node.display_name = operation.display_name
+        elif isinstance(operation, SetComponentVersionOperation):
+            node = self._node(page, operation.node_id, aliases, f"{path}.nodeId")
+            node.component_version = operation.component_version
         elif isinstance(operation, SetBindingOperation):
             node = self._node(page, operation.node_id, aliases, f"{path}.nodeId")
             key = f"{node.id}.{operation.prop}"

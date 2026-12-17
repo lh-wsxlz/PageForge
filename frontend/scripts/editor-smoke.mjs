@@ -78,12 +78,48 @@ try {
     "Autosave did not preserve the edited and duplicated buttons.",
   );
 
+  await page.locator('[data-node-id="search_button"]').click();
+  const clickBehavior = page
+    .locator(".behavior-event")
+    .filter({ hasText: "点击" })
+    .first();
+  await clickBehavior.waitFor();
+  await clickBehavior
+    .locator(".action-chain__add select")
+    .first()
+    .selectOption("condition");
+  await clickBehavior
+    .locator(".action-chain__add button")
+    .first()
+    .click();
+  const conditionCard = clickBehavior
+    .locator('.action-card[data-action-type="condition"]')
+    .last();
+  await conditionCard.getByLabel("左侧表达式").fill("$state.query");
+  await page.waitForTimeout(350);
+  const behaviorStored = await page.evaluate(() => {
+    const pageData = JSON.parse(
+      localStorage.getItem("pageforge.page.v2") ?? "{}",
+    );
+    return pageData.behaviors?.events?.["search_button.click"]?.some(
+      (action) => action.type === "condition",
+    );
+  });
+  assert(
+    behaviorStored === true,
+    "The visual behavior editor did not persist a condition action.",
+  );
+
   await page.getByRole("button", { name: "运行", exact: true }).click();
   const runtimeInput = page.getByPlaceholder("搜索订单号或客户");
   await runtimeInput.fill("北岸");
   await page.getByRole("button", { name: "查询订单", exact: true }).click();
   await page.locator(".runtime-toast").waitFor();
   await page.waitForTimeout(450);
+  await page
+    .locator(".runtime-log")
+    .getByText("条件成立", { exact: false })
+    .waitFor();
 
   const tableBody = page.locator(".node--table tbody");
   const filteredTable = await tableBody.innerText();
@@ -252,6 +288,22 @@ try {
 
   await page
     .getByLabel("描述你希望如何修改当前页面")
+    .fill("给查询按钮添加校验脚本");
+  await page.getByRole("button", { name: "生成修改" }).click();
+  await page.getByText("待确认", { exact: true }).waitFor();
+  const changeSetPanel = page.locator(".agent-changeset");
+  await changeSetPanel.waitFor();
+  await changeSetPanel
+    .getByText("查询条件校验", { exact: true })
+    .waitFor();
+  await changeSetPanel
+    .getByText(/新建 · v1\.0\.0/)
+    .waitFor();
+  await page.getByRole("button", { name: "应用修改" }).click();
+  await page.locator(".agent-message--notice").waitFor();
+
+  await page
+    .getByLabel("描述你希望如何修改当前页面")
     .fill("用现有组件做一个登录页面");
   await page.getByRole("button", { name: "生成修改" }).click();
   await page.getByText("待确认", { exact: true }).waitFor();
@@ -263,8 +315,65 @@ try {
     "The generated login page did not replace the previous page content.",
   );
 
+  await page
+    .getByRole("button", { name: "Agent 记忆与评测" })
+    .click();
+  const operations = page.getByRole("dialog", {
+    name: "Agent 记忆与评测",
+  });
+  await operations.getByText("运行与评测").waitFor();
+  await operations
+    .getByRole("button", { name: "运行离线回归" })
+    .click();
+  await operations
+    .getByText("离线回归已完成，本次使用 Fake 模型，不消耗 AI Token。")
+    .waitFor({ timeout: 15000 });
+  await operations.getByText("最近结果").waitFor();
+
+  await operations.getByRole("button", { name: /记忆管理/ }).click();
+  const memoryForm = operations.locator(".memory-create");
+  await memoryForm
+    .locator("textarea")
+    .fill("这是由用户维护的 E2E 项目记忆");
+  await memoryForm
+    .getByRole("button", { name: "添加", exact: true })
+    .click();
+  const createdMemory = operations
+    .locator(".memory-card")
+    .filter({ hasText: "这是由用户维护的 E2E 项目记忆" });
+  await createdMemory.waitFor();
+  await createdMemory.getByRole("button", { name: "固定" }).click();
+  await createdMemory
+    .getByRole("button", { name: "取消固定" })
+    .waitFor();
+
+  await operations
+    .getByRole("button", { name: "由 Agent 压缩" })
+    .click();
+  const compressionPreview = operations.locator(
+    ".memory-compression-preview",
+  );
+  await compressionPreview.waitFor({ timeout: 10000 });
+  if (
+    await compressionPreview
+      .getByRole("button", { name: "确认合并" })
+      .isVisible()
+  ) {
+    await compressionPreview
+      .getByRole("button", { name: "确认合并" })
+      .click();
+    await operations
+      .getByText(/Agent 已将/, { exact: false })
+      .waitFor();
+  }
+
+  page.once("dialog", (dialog) => dialog.accept());
+  await createdMemory.getByRole("button", { name: "删除" }).click();
+  await createdMemory.waitFor({ state: "detached" });
+  await operations.getByRole("button", { name: "关闭" }).click();
+
   console.log(
-    "E2E smoke passed: editor, presets, tokens, component studio, styles, runtime, Agent patch and login generation.",
+    "E2E smoke passed: editor, presets, tokens, component studio, styles, runtime, Agent patch, login generation, memory and evaluation.",
   );
 } finally {
   await browser.close();

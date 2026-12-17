@@ -97,6 +97,8 @@ function updateFromInput(
           placeholder="ID，例如 color.accent"
           aria-label="样式变量 ID"
         />
+      </div>
+      <div class="token-form__row">
         <input
           v-model="draft.value"
           type="text"

@@ -8,11 +8,13 @@ import {
   type Ref,
 } from "vue";
 
+import { computeStateUpdate } from "@/behavior/actions";
 import { executeApiOperation } from "@/runtime/apiRuntime";
 import {
   evaluateExpression,
   evaluateValue,
   filterMockRows,
+  getValueAtPath,
   matchesCondition,
   setValueAtPath,
 } from "@/runtime/expression";
@@ -361,9 +363,22 @@ export function usePageRuntime(
     switch (action.type) {
       case "setState": {
         const path = String(action.params.path ?? "");
-        const value = evaluate(action.params.value, scope);
-        if (setValueAtPath(state, path, value)) {
-          addLog("setState", `${path} 已更新`);
+        const mode = String(action.params.mode ?? "set");
+        const current = getValueAtPath(state, path);
+        const nextValue = computeStateUpdate(
+          current,
+          mode === "toggle"
+            ? undefined
+            : evaluate(action.params.value, scope),
+          mode,
+        );
+        if (setValueAtPath(state, path, nextValue)) {
+          addLog(
+            "setState",
+            mode === "set"
+              ? `${path} 已更新`
+              : `${path} 已${mode === "toggle" ? "切换" : "更新"}`,
+          );
           return true;
         } else {
           addLog("setState", `状态路径 ${path} 无效`, "error");
@@ -376,6 +391,40 @@ export function usePageRuntime(
           ? (action.params.actions as ActionSpec[])
           : [];
         for (const nestedAction of actions) {
+          if (!(await executeAction(nestedAction, scope, epoch))) {
+            return false;
+          }
+        }
+        return true;
+      }
+
+      case "condition": {
+        const condition = action.params.condition;
+        if (
+          !condition ||
+          typeof condition !== "object" ||
+          Array.isArray(condition)
+        ) {
+          addLog("condition", "条件分支配置无效", "error");
+          return false;
+        }
+        const matched = matchesCondition(
+          condition as {
+            operator: string;
+            left: string;
+            right?: unknown;
+          },
+          { ...scope, state },
+        );
+        const branchKey = matched ? "then" : "else";
+        const branch = Array.isArray(action.params[branchKey])
+          ? (action.params[branchKey] as ActionSpec[])
+          : [];
+        addLog(
+          "condition",
+          matched ? "条件成立，执行 then 分支" : "条件不成立，执行 else 分支",
+        );
+        for (const nestedAction of branch) {
           if (!(await executeAction(nestedAction, scope, epoch))) {
             return false;
           }

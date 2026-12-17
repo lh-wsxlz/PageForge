@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 
+import { getAgentChangeSetPreview } from "@/agent/agentApi";
 import { componentById } from "@/registry/components";
 import type {
+  AgentChangeSetPreview,
   AgentModelCall,
   AgentRunResult,
+  ChangeSetResourcePreview,
   NodeChange,
 } from "@/types/agent";
 
@@ -28,6 +31,7 @@ const emit = defineEmits<{
 }>();
 
 const instruction = ref("");
+const changeSetPreview = ref<AgentChangeSetPreview | null>(null);
 const quickPrompts = [
   "在这里添加一个按钮",
   "把页面改名为订单中心",
@@ -108,6 +112,54 @@ const diffRows = computed(() => {
   }
   return rows;
 });
+
+const resourceRows = computed<ChangeSetResourcePreview[]>(() => {
+  const result = props.result;
+  if (!result?.changeSet?.resourceDrafts.length) {
+    return [];
+  }
+  const previewByKey = new Map(
+    (changeSetPreview.value?.resources ?? []).map((item) => [
+      item.key,
+      item,
+    ]),
+  );
+  return result.changeSet.resourceDrafts.map((draft) => {
+    const preview = previewByKey.get(draft.key);
+    return {
+      key: draft.key,
+      kind: draft.kind,
+      id: draft.id,
+      mode: draft.mode,
+      baseVersion: draft.baseVersion,
+      plannedVersion: preview?.plannedVersion,
+      title: draft.title,
+      summary: draft.summary,
+      valid: preview?.valid ?? true,
+      issues: preview?.issues ?? [],
+    };
+  });
+});
+
+watch(
+  () => [props.result?.runId, props.result?.status] as const,
+  async ([runId, status]) => {
+    changeSetPreview.value = null;
+    if (
+      !runId ||
+      status !== "awaiting_confirmation" ||
+      !props.result?.changeSet?.resourceDrafts.length
+    ) {
+      return;
+    }
+    try {
+      changeSetPreview.value = await getAgentChangeSetPreview(runId);
+    } catch {
+      // Keep the ChangeSet summary usable if version enrichment fails.
+    }
+  },
+  { immediate: true },
+);
 
 const canRun = computed(
   () => !props.busy && instruction.value.trim().length > 0,
@@ -202,6 +254,7 @@ function agentRoleLabel(agent: AgentModelCall["agent"]): string {
     executor: "执行 Agent",
     reviewer: "审查 Agent",
     component: "组件 Agent",
+    memory: "记忆 Agent",
     unknown: "模型",
   };
   return labels[agent] ?? agent;
@@ -216,6 +269,7 @@ function modelStageLabel(stage: string): string {
     review_task: "任务审查",
     generate_page_patch: "生成 Patch",
     generate_component: "生成组件",
+    compress_memories: "记忆压缩",
   };
   return labels[stage] ?? stage;
 }
@@ -284,6 +338,25 @@ function fieldLabel(field: string): string {
     repeat: "循环",
   };
   return labels[field] ?? field;
+}
+
+function resourceKindLabel(kind: string): string {
+  const labels: Record<string, string> = {
+    component: "组件",
+    script: "脚本",
+    api: "接口",
+  };
+  return labels[kind] ?? kind;
+}
+
+function resourceVersionLabel(row: ChangeSetResourcePreview): string {
+  if (row.plannedVersion) {
+    return `${row.mode === "create" ? "新建" : "更新"} · v${row.plannedVersion}`;
+  }
+  if (row.mode === "update") {
+    return `基于 v${row.baseVersion ?? "?"} 更新`;
+  }
+  return "新建";
 }
 
 function submit(): void {
@@ -444,6 +517,36 @@ function sendAmendment(): void {
             </div>
           </div>
 
+          <section v-if="resourceRows.length" class="agent-changeset">
+            <header>
+              <strong>配套资源</strong>
+              <span>与页面作为同一 ChangeSet 一起应用</span>
+            </header>
+            <article
+              v-for="row in resourceRows"
+              :key="row.key"
+              class="agent-changeset__item"
+              :class="{ 'is-invalid': !row.valid }"
+            >
+              <span class="agent-changeset__kind">
+                {{ resourceKindLabel(row.kind) }}
+              </span>
+              <div>
+                <strong>{{ row.title }}</strong>
+                <code>{{ row.id }}</code>
+                <p>{{ row.summary }}</p>
+                <small>{{ resourceVersionLabel(row) }}</small>
+                <p
+                  v-for="issue in row.issues"
+                  :key="issue.code"
+                  class="agent-changeset__issue"
+                >
+                  {{ issue.message }}
+                </p>
+              </div>
+            </article>
+          </section>
+
           <div v-if="diffRows.length" class="agent-diff">
             <div
               v-for="row in diffRows"
@@ -541,6 +644,9 @@ function sendAmendment(): void {
                 </div>
                 <small>
                   第 {{ call.roundIndex }} 轮
+                  <template v-if="call.retryIndex">
+                    · 重试 {{ call.retryIndex }}
+                  </template>
                   <template v-if="call.attempt">
                     · 第 {{ call.attempt }} 次尝试
                   </template>
