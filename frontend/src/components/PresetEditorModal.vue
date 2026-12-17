@@ -28,7 +28,7 @@ const title = ref(props.preset?.title ?? "");
 const description = ref(props.preset?.description ?? "");
 const tags = ref(props.preset?.tags.join("，") ?? "");
 const useCases = ref(props.preset?.useCases.join("，") ?? "");
-const captureCurrent = ref(false);
+const captureCurrent = ref(Boolean(props.sourceNode && !props.preset));
 const error = ref("");
 
 const editing = computed(() => Boolean(props.preset));

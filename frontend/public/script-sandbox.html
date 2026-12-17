@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; connect-src 'none'; navigate-to 'none'; img-src data:; style-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>PageForge Script Sandbox</title>
+  </head>
+  <body>
+    <script>
+      window.addEventListener("message", async (event) => {
+        const data = event.data;
+        if (
+          !data ||
+          typeof data !== "object" ||
+          data.type !== "pageforge-script-execute"
+        ) {
+          return;
+        }
+        try {
+          const module = { exports: {} };
+          const factory = new Function(
+            "module",
+            "exports",
+            `${String(data.code || "")}\n//# sourceURL=pageforge-script.js`,
+          );
+          factory(module, module.exports);
+          const run = module.exports.run;
+          if (typeof run !== "function") {
+            throw new Error("脚本模块没有导出 run 函数。");
+          }
+          const result = await run(data.input);
+          event.source.postMessage(
+            {
+              type: "pageforge-script-result",
+              id: data.id,
+              ok: true,
+              result,
+            },
+            "*",
+          );
+        } catch (error) {
+          event.source.postMessage(
+            {
+              type: "pageforge-script-result",
+              id: data.id,
+              ok: false,
+              error:
+                error instanceof Error ? error.message : String(error),
+            },
+            "*",
+          );
+        }
+      });
+    </script>
+  </body>
+</html>

@@ -58,10 +58,16 @@ const tagByComponent: Record<string, string> = {
 };
 
 const customManifest = computed(
-  () => props.customManifests?.[props.node.componentId],
+  () =>
+    props.customManifests?.[
+      `${props.node.componentId}@${props.node.componentVersion}`
+    ] ?? props.customManifests?.[props.node.componentId],
 );
 const customComponent = computed(
-  () => props.customComponents?.[props.node.componentId],
+  () =>
+    props.customComponents?.[
+      `${props.node.componentId}@${props.node.componentVersion}`
+    ] ?? props.customComponents?.[props.node.componentId],
 );
 const registeredManifest = computed(
   () =>
@@ -91,10 +97,26 @@ const resolvedProps = computed(() => {
   };
 });
 
+const structuredStyle = computed(() =>
+  resolveComponentStyle(props.node),
+);
+
 const style = computed(() => {
-  const nextStyle = structuredStyleToCss(
-    resolveComponentStyle(props.node),
-  );
+  const resolved = structuredStyle.value;
+  let nodeStyle = resolved;
+  if (componentName.value === "Card") {
+    const { spacing, ...rest } = resolved;
+    nodeStyle = {
+      ...rest,
+      layout: undefined,
+      spacing: spacing
+        ? {
+            margin: spacing.margin,
+          }
+        : undefined,
+    };
+  }
+  const nextStyle = structuredStyleToCss(nodeStyle);
 
   if (componentName.value === "Page" && !nextStyle.backgroundColor) {
     nextStyle.backgroundColor = String(
@@ -116,6 +138,19 @@ const style = computed(() => {
   }
 
   return nextStyle;
+});
+
+const childrenStyle = computed(() => {
+  if (componentName.value !== "Card") {
+    return {};
+  }
+  return structuredStyleToCss({
+    layout: structuredStyle.value.layout,
+    spacing: {
+      gap: structuredStyle.value.spacing?.gap,
+      padding: structuredStyle.value.spacing?.padding,
+    },
+  });
 });
 
 const classes = computed(() => [
@@ -245,7 +280,9 @@ function handleContextMenu(event: MouseEvent): void {
         <p v-if="resolvedProps.description">{{ resolvedProps.description }}</p>
       </header>
       <div class="node__card-body">
-        <slot />
+        <div class="node__card-children" :style="childrenStyle">
+          <slot />
+        </div>
       </div>
     </template>
 

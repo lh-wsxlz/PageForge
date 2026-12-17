@@ -67,7 +67,10 @@ function updateFromInput(
 <template>
   <div class="token-panel">
     <div class="preset-toolbar">
-      <p>样式引用 Token 后，修改变量即可统一更新所有绑定实例。</p>
+      <p>
+        样式变量（Design Token）是全局复用的样式值。例如多个组件都引用“品牌主色”，
+        修改一次即可同步更新；它与大模型计费的 Token 数量无关。
+      </p>
     </div>
 
     <form class="token-form" @submit.prevent="addToken">
@@ -76,10 +79,10 @@ function updateFromInput(
           v-model="draft.label"
           type="text"
           maxlength="80"
-          placeholder="Token 名称"
-          aria-label="Token 名称"
+          placeholder="样式变量名称"
+          aria-label="样式变量名称"
         />
-        <select v-model="draft.category" aria-label="Token 类型">
+        <select v-model="draft.category" aria-label="样式变量类型">
           <option value="color">颜色</option>
           <option value="radius">圆角</option>
           <option value="spacing">间距</option>
@@ -92,14 +95,14 @@ function updateFromInput(
           type="text"
           maxlength="100"
           placeholder="ID，例如 color.accent"
-          aria-label="Token ID"
+          aria-label="样式变量 ID"
         />
         <input
           v-model="draft.value"
           type="text"
           maxlength="200"
           placeholder="#2455e6 或 18px"
-          aria-label="Token 值"
+          aria-label="样式变量值"
         />
         <button type="submit">添加</button>
       </div>

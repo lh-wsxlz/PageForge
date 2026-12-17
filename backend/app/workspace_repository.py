@@ -11,10 +11,18 @@ from app.database import (
     ComponentVersionRecord,
     Database,
     DesignTokenRecord,
+    IntegrationModuleRecord,
     PageRecord,
     PageVersionRecord,
     PresetAssetRecord,
     ProjectRecord,
+)
+from app.schemas.integration import (
+    ApiOperationSpec,
+    ApiOperationView,
+    ScriptModuleDetail,
+    ScriptModuleRuntimeView,
+    ScriptModuleSummary,
 )
 from app.schemas.page import PageDocument
 from app.schemas.workspace import (
@@ -27,6 +35,9 @@ from app.schemas.workspace import (
     PresetAssetSnapshot,
 )
 from app.services.page_revision import page_revision
+from app.services.integration_references import (
+    collect_page_integration_refs,
+)
 
 
 class WorkspaceRepository:
@@ -339,6 +350,7 @@ class WorkspaceRepository:
                 record.manifest = manifest
                 record.source_code = source_code
                 record.compiled = compiled
+                record.archived = False
             session.flush()
             if files is not None:
                 session.execute(
@@ -366,10 +378,19 @@ class WorkspaceRepository:
                 created_at=record.created_at,
             )
 
-    def list_component_versions(self) -> list[ComponentVersionItem]:
+    def list_component_versions(
+        self,
+        *,
+        include_archived: bool = False,
+    ) -> list[ComponentVersionItem]:
         with self._database.sessions() as session:
+            statement = select(ComponentVersionRecord)
+            if not include_archived:
+                statement = statement.where(
+                    ComponentVersionRecord.archived.is_(False)
+                )
             records = session.scalars(
-                select(ComponentVersionRecord).order_by(
+                statement.order_by(
                     ComponentVersionRecord.component_id,
                     ComponentVersionRecord.id.desc(),
                 )
@@ -418,6 +439,33 @@ class WorkspaceRepository:
                 result.append(item)
         return result
 
+    def get_component_version(
+        self,
+        component_id: str,
+        version: str,
+        *,
+        include_archived: bool = True,
+    ) -> ComponentVersionItem | None:
+        with self._database.sessions() as session:
+            statement = select(ComponentVersionRecord).where(
+                ComponentVersionRecord.component_id == component_id,
+                ComponentVersionRecord.version == version,
+            )
+            if not include_archived:
+                statement = statement.where(
+                    ComponentVersionRecord.archived.is_(False)
+                )
+            record = session.scalar(statement)
+            if record is None:
+                return None
+            return ComponentVersionItem(
+                component_id=record.component_id,
+                version=record.version,
+                manifest=record.manifest,
+                compiled=record.compiled,
+                created_at=record.created_at,
+            )
+
     def component_files(
         self,
         component_id: str,
@@ -446,18 +494,273 @@ class WorkspaceRepository:
             ).all()
             if not versions:
                 return False
-            session.execute(
-                delete(ComponentFileRecord).where(
-                    ComponentFileRecord.component_id == component_id
-                )
-            )
-            session.execute(
-                delete(ComponentVersionRecord).where(
-                    ComponentVersionRecord.component_id == component_id
-                )
-            )
+            # Component nodes pin an exact version. Archiving keeps existing
+            # pages, page history and exports reproducible while removing the
+            # component from the editable catalog.
+            for record in versions:
+                record.archived = True
             session.commit()
             return True
+
+    def latest_script_modules(self) -> list[ScriptModuleDetail]:
+        return self._latest_integration_modules("script", _script_detail)
+
+    def script_module_versions(
+        self,
+        script_id: str,
+    ) -> list[ScriptModuleDetail]:
+        return self._integration_versions(
+            "script",
+            script_id,
+            _script_detail,
+        )
+
+    def get_script_module(
+        self,
+        script_id: str,
+        version: str,
+    ) -> ScriptModuleDetail | None:
+        record = self._get_integration_record("script", script_id, version)
+        return _script_detail(record) if record is not None else None
+
+    def list_script_runtime_views(self) -> list[ScriptModuleRuntimeView]:
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(IntegrationModuleRecord)
+                .where(IntegrationModuleRecord.kind == "script")
+                .order_by(
+                    IntegrationModuleRecord.module_id,
+                    IntegrationModuleRecord.id.desc(),
+                )
+            ).all()
+            return [
+                ScriptModuleRuntimeView(
+                    id=record.module_id,
+                    version=record.version,
+                    title=record.title,
+                    compiled_source=record.compiled_source or "",
+                )
+                for record in records
+            ]
+
+    def save_script_module_version(
+        self,
+        *,
+        script_id: str,
+        version: str,
+        summary: str,
+        title: str,
+        description: str,
+        source: str,
+        compiled_source: str,
+    ) -> ScriptModuleDetail:
+        record = self._insert_integration_version(
+            module_id=script_id,
+            kind="script",
+            version=version,
+            title=title,
+            description=description,
+            definition={"summary": summary},
+            source=source,
+            compiled_source=compiled_source,
+        )
+        return _script_detail(record)
+
+    def latest_api_operations(self) -> list[ApiOperationView]:
+        return self._latest_integration_modules("api", _api_operation_view)
+
+    def api_operation_versions(
+        self,
+        operation_id: str,
+    ) -> list[ApiOperationView]:
+        return self._integration_versions(
+            "api",
+            operation_id,
+            _api_operation_view,
+        )
+
+    def get_api_operation(
+        self,
+        operation_id: str,
+        version: str,
+    ) -> ApiOperationView | None:
+        record = self._get_integration_record(
+            "api",
+            operation_id,
+            version,
+        )
+        return _api_operation_view(record) if record is not None else None
+
+    def list_api_operation_views(self) -> list[ApiOperationView]:
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(IntegrationModuleRecord)
+                .where(IntegrationModuleRecord.kind == "api")
+                .order_by(
+                    IntegrationModuleRecord.module_id,
+                    IntegrationModuleRecord.id.desc(),
+                )
+            ).all()
+            return [_api_operation_view(record) for record in records]
+
+    def save_api_operation_version(
+        self,
+        *,
+        operation_id: str,
+        version: str,
+        summary: str,
+        definition: dict[str, Any],
+    ) -> ApiOperationView:
+        record = self._insert_integration_version(
+            module_id=operation_id,
+            kind="api",
+            version=version,
+            title=str(definition["title"]),
+            description=str(definition.get("description", "")),
+            definition={**definition, "summary": summary},
+            source=None,
+            compiled_source=None,
+        )
+        return _api_operation_view(record)
+
+    def integration_reference_count(
+        self,
+        module_id: str,
+        version: str | None = None,
+    ) -> list[str]:
+        references: list[str] = []
+        with self._database.sessions() as session:
+            pages = session.scalars(select(PageRecord)).all()
+            versions = session.scalars(select(PageVersionRecord)).all()
+            for page in pages:
+                references.extend(
+                    _matching_references(
+                        page.id,
+                        page.document,
+                        module_id,
+                        version,
+                    )
+                )
+            for item in versions:
+                references.extend(
+                    _matching_references(
+                        f"{item.page_id}@v{item.version}",
+                        item.document,
+                        module_id,
+                        version,
+                    )
+                )
+        return sorted(set(references))
+
+    def delete_integration_module(
+        self,
+        module_id: str,
+        kind: str,
+    ) -> tuple[bool, list[str]]:
+        references = self.integration_reference_count(module_id)
+        if references:
+            return False, references
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(IntegrationModuleRecord).where(
+                    IntegrationModuleRecord.module_id == module_id
+                )
+            ).all()
+            if not records:
+                return False, []
+            if any(record.kind != kind for record in records):
+                return False, []
+            if all(record.archived for record in records):
+                return False, []
+            for record in records:
+                record.archived = True
+            session.commit()
+            return True, []
+
+    def _insert_integration_version(
+        self,
+        *,
+        module_id: str,
+        kind: str,
+        version: str,
+        title: str,
+        description: str,
+        definition: dict[str, Any],
+        source: str | None,
+        compiled_source: str | None,
+    ) -> IntegrationModuleRecord:
+        with self._database.sessions() as session:
+            record = IntegrationModuleRecord(
+                module_id=module_id,
+                kind=kind,
+                version=version,
+                title=title,
+                description=description,
+                definition=definition,
+                source=source,
+                compiled_source=compiled_source,
+            )
+            session.add(record)
+            session.commit()
+            session.refresh(record)
+            return record
+
+    def _get_integration_record(
+        self,
+        kind: str,
+        module_id: str,
+        version: str,
+    ) -> IntegrationModuleRecord | None:
+        with self._database.sessions() as session:
+            return session.scalar(
+                select(IntegrationModuleRecord).where(
+                    IntegrationModuleRecord.kind == kind,
+                    IntegrationModuleRecord.module_id == module_id,
+                    IntegrationModuleRecord.version == version,
+                )
+            )
+
+    def _latest_integration_modules(
+        self,
+        kind: str,
+        mapper: Any,
+    ) -> list[Any]:
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(IntegrationModuleRecord)
+                .where(
+                    IntegrationModuleRecord.kind == kind,
+                    IntegrationModuleRecord.archived.is_(False),
+                )
+                .order_by(
+                    IntegrationModuleRecord.module_id,
+                    IntegrationModuleRecord.id.desc(),
+                )
+            ).all()
+            latest: dict[str, IntegrationModuleRecord] = {}
+            for record in records:
+                latest.setdefault(record.module_id, record)
+            return [
+                mapper(latest[module_id])
+                for module_id in sorted(latest)
+            ]
+
+    def _integration_versions(
+        self,
+        kind: str,
+        module_id: str,
+        mapper: Any,
+    ) -> list[Any]:
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(IntegrationModuleRecord)
+                .where(
+                    IntegrationModuleRecord.kind == kind,
+                    IntegrationModuleRecord.module_id == module_id,
+                )
+                .order_by(IntegrationModuleRecord.id.desc())
+            ).all()
+            return [mapper(record) for record in records]
 
     def save_run(
         self,
@@ -572,3 +875,55 @@ def _dump_page(page: PageDocument) -> dict[str, Any]:
         by_alias=True,
         exclude_none=True,
     )
+
+
+def _script_detail(
+    record: IntegrationModuleRecord,
+) -> ScriptModuleDetail:
+    return ScriptModuleDetail(
+        id=record.module_id,
+        version=record.version,
+        title=record.title,
+        description=record.description,
+        source=record.source or "",
+        compiled_source=record.compiled_source or "",
+        created_at=record.created_at,
+    )
+
+
+def _api_operation_view(
+    record: IntegrationModuleRecord,
+) -> ApiOperationView:
+    payload = {
+        key: value
+        for key, value in record.definition.items()
+        if key != "summary"
+    }
+    return ApiOperationView.model_validate(
+        {
+            **payload,
+            "created_at": record.created_at,
+        }
+    )
+
+
+def _matching_references(
+    label: str,
+    document: dict[str, Any],
+    module_id: str,
+    version: str | None,
+) -> list[str]:
+    scripts, api_operations = collect_page_integration_refs(document)
+    result = [
+        f"script:{item_id}@{item_version} in {label}"
+        for item_id, item_version in scripts
+        if item_id == module_id
+        and (version is None or item_version == version)
+    ]
+    result.extend(
+        f"api:{item_id}@{item_version} in {label}"
+        for item_id, item_version in api_operations
+        if item_id == module_id
+        and (version is None or item_version == version)
+    )
+    return result

@@ -7,6 +7,11 @@ from app.services.component_registry import (
     load_component_manifests,
     load_component_presets,
 )
+from app.schemas.integration import (
+    ApiOperationView,
+    ScriptModuleRuntimeView,
+    ScriptModuleSummary,
+)
 from app.workspace_repository import WorkspaceRepository
 
 
@@ -15,9 +20,11 @@ _repository: WorkspaceRepository | None = None
 
 def configure_asset_repository(
     repository: WorkspaceRepository | None,
-) -> None:
+) -> WorkspaceRepository | None:
     global _repository
+    previous = _repository
     _repository = repository
+    return previous
 
 
 def runtime_tokens(
@@ -49,6 +56,26 @@ def runtime_components(
         for item in repo.latest_components():
             components[item.component_id] = dict(item.manifest)
     return components
+
+
+def runtime_component_versions(
+    repository: WorkspaceRepository | None = None,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Return manifests addressable by the exact component version.
+
+    Existing pages keep their pinned version after a component is updated or
+    archived. The catalog still uses only the latest active manifest.
+    """
+
+    repo = repository or _repository
+    versions: dict[tuple[str, str], dict[str, Any]] = {}
+    for manifest in load_component_manifests().values():
+        versions[(manifest["id"], manifest["version"])] = dict(manifest)
+    if repo is not None:
+        for item in repo.list_component_versions(include_archived=True):
+            manifest = dict(item.manifest)
+            versions[(item.component_id, item.version)] = manifest
+    return versions
 
 
 def search_runtime_components(
@@ -89,7 +116,6 @@ def runtime_presets(
         return list(builtin.values())
 
     _, snapshot, _ = repo.workspace("page_welcome")
-    hidden = set(snapshot.hidden_preset_ids)
     overrides = {
         preset.id: preset.model_dump(
             mode="json",
@@ -101,7 +127,6 @@ def runtime_presets(
     result = [
         overrides.get(preset_id, preset)
         for preset_id, preset in builtin.items()
-        if preset_id not in hidden
     ]
     result.extend(
         preset
@@ -152,6 +177,43 @@ def get_runtime_preset(
         ),
         None,
     )
+
+
+def runtime_script_modules() -> list[ScriptModuleRuntimeView]:
+    repo = _repository
+    if repo is None:
+        return []
+    return repo.list_script_runtime_views()
+
+
+def latest_script_summaries() -> list[ScriptModuleSummary]:
+    repo = _repository
+    if repo is None:
+        return []
+    return [
+        ScriptModuleSummary(
+            id=item.id,
+            version=item.version,
+            title=item.title,
+            description=item.description,
+            created_at=item.created_at,
+        )
+        for item in repo.latest_script_modules()
+    ]
+
+
+def runtime_api_operations() -> list[ApiOperationView]:
+    repo = _repository
+    if repo is None:
+        return []
+    return repo.list_api_operation_views()
+
+
+def latest_api_operations() -> list[ApiOperationView]:
+    repo = _repository
+    if repo is None:
+        return []
+    return repo.latest_api_operations()
 
 
 def _css_reference(token_id: str) -> str:

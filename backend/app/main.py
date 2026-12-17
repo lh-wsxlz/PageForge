@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from sqlalchemy.exc import IntegrityError
 
 from app.agent.chat_model import create_agent_model
 from app.agent.graph import AgentRunService
@@ -36,6 +37,17 @@ from app.schemas.component import (
     CustomComponentDetail,
     CustomComponentManifest,
     CustomComponentVersionView,
+)
+from app.schemas.integration import (
+    ApiOperationGenerationRequest,
+    ApiOperationSaveRequest,
+    ApiOperationSpec,
+    ApiOperationView,
+    IntegrationDeleteResult,
+    ScriptGenerationRequest,
+    ScriptModuleDetail,
+    ScriptModuleRuntimeView,
+    ScriptModuleSaveRequest,
 )
 from app.schemas.page import PageDocument, ValidationResult
 from app.schemas.memory import (
@@ -69,6 +81,7 @@ from app.services.component_registry import (
     load_example_page,
 )
 from app.services.code_sandbox import CodeSandboxService
+from app.services.component_references import collect_component_refs
 from app.services.live_assets import (
     configure_asset_repository,
     get_runtime_preset,
@@ -77,7 +90,11 @@ from app.services.live_assets import (
 from app.services.page_validator import PageValidator
 from app.services.page_patch import PagePatchApplier
 from app.services.page_revision import page_revision
+from app.services.integration_references import (
+    collect_page_integration_refs,
+)
 from app.services.export_service import ProjectExportService
+from app.services.script_compiler import ScriptCompilerService
 from app.workspace_repository import WorkspaceRepository
 
 
@@ -131,6 +148,7 @@ agent_service = AgentRunService(
 run_state_store = create_run_store()
 export_service = ProjectExportService()
 code_sandbox_service = CodeSandboxService()
+script_compiler_service = ScriptCompilerService()
 
 PREVIEW_CSP = (
     "default-src 'self'; "
@@ -197,16 +215,344 @@ def workspace(
         custom_presets=presets.custom_presets,
         hidden_preset_ids=presets.hidden_preset_ids,
         design_tokens=tokens,
+        script_modules=workspace_repository.list_script_runtime_views(),
+        api_operations=workspace_repository.list_api_operation_views(),
     )
 
 
 @app.post("/api/pages/save", response_model=PageSaveResult)
 def save_page(request: PageSaveRequest) -> PageSaveResult:
+    validation = validator.validate(request.page)
+    if not validation.valid:
+        raise HTTPException(
+            status_code=422,
+            detail="；".join(issue.message for issue in validation.issues),
+        )
     return workspace_repository.save_page(
         request.page,
         label=request.label,
         create_version=request.create_version,
     )
+
+
+@app.get(
+    "/api/script-modules",
+    response_model=list[ScriptModuleDetail],
+)
+def script_modules() -> list[ScriptModuleDetail]:
+    return workspace_repository.latest_script_modules()
+
+
+@app.get(
+    "/api/script-modules/{script_id}/versions",
+    response_model=list[ScriptModuleDetail],
+)
+def script_module_versions(script_id: str) -> list[ScriptModuleDetail]:
+    return workspace_repository.script_module_versions(script_id)
+
+
+@app.get(
+    "/api/script-modules/{script_id}/versions/{version}",
+    response_model=ScriptModuleDetail,
+)
+def script_module_version(
+    script_id: str,
+    version: str,
+) -> ScriptModuleDetail:
+    item = workspace_repository.get_script_module(script_id, version)
+    if item is None:
+        raise HTTPException(
+            status_code=404,
+            detail="脚本模块版本不存在。",
+        )
+    return item
+
+
+@app.post(
+    "/api/script-modules",
+    response_model=ScriptModuleDetail,
+)
+def save_script_module(
+    request: ScriptModuleSaveRequest,
+) -> ScriptModuleDetail:
+    existing = workspace_repository.script_module_versions(request.id)
+    version = _resolve_module_version(
+        existing_versions=[item.version for item in existing],
+        base_version=request.base_version,
+        kind="脚本",
+    )
+    compiled = script_compiler_service.compile(request.source)
+    if not compiled.valid or compiled.compiled_source is None:
+        raise HTTPException(
+            status_code=422,
+            detail="；".join(compiled.issues) or "脚本模块校验失败。",
+        )
+    try:
+        return workspace_repository.save_script_module_version(
+            script_id=request.id,
+            version=version,
+            summary=request.summary,
+            title=request.title,
+            description=request.description,
+            source=request.source,
+            compiled_source=compiled.compiled_source,
+        )
+    except IntegrityError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="脚本模块版本已存在，请刷新后重试。",
+        ) from error
+
+
+@app.delete(
+    "/api/script-modules/{script_id}",
+    response_model=IntegrationDeleteResult,
+)
+def delete_script_module(script_id: str) -> IntegrationDeleteResult:
+    deleted, references = workspace_repository.delete_integration_module(
+        script_id,
+        "script",
+    )
+    if references:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "脚本仍被页面版本引用，不能删除："
+                + "、".join(references[:8])
+            ),
+        )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="脚本模块不存在。")
+    return IntegrationDeleteResult(
+        id=script_id,
+        deleted=True,
+        references=[],
+    )
+
+
+@app.get(
+    "/api/api-operations",
+    response_model=list[ApiOperationView],
+)
+def api_operations() -> list[ApiOperationView]:
+    return workspace_repository.latest_api_operations()
+
+
+@app.get(
+    "/api/api-operations/{operation_id}/versions",
+    response_model=list[ApiOperationView],
+)
+def api_operation_versions(operation_id: str) -> list[ApiOperationView]:
+    return workspace_repository.api_operation_versions(operation_id)
+
+
+@app.get(
+    "/api/api-operations/{operation_id}/versions/{version}",
+    response_model=ApiOperationView,
+)
+def api_operation_version(
+    operation_id: str,
+    version: str,
+) -> ApiOperationView:
+    item = workspace_repository.get_api_operation(operation_id, version)
+    if item is None:
+        raise HTTPException(
+            status_code=404,
+            detail="接口操作版本不存在。",
+        )
+    return item
+
+
+@app.post(
+    "/api/api-operations",
+    response_model=ApiOperationView,
+)
+def save_api_operation(
+    request: ApiOperationSaveRequest,
+) -> ApiOperationView:
+    existing = workspace_repository.api_operation_versions(request.id)
+    version = _resolve_module_version(
+        existing_versions=[item.version for item in existing],
+        base_version=request.base_version,
+        kind="接口",
+    )
+    definition = ApiOperationSpec(
+        id=request.id,
+        version=version,
+        title=request.title,
+        description=request.description,
+        method=request.method,
+        path=request.path,
+        auth_mode=request.auth_mode,
+        headers=request.headers,
+        timeout_ms=request.timeout_ms,
+        response_mode=request.response_mode,
+    )
+    try:
+        return workspace_repository.save_api_operation_version(
+            operation_id=request.id,
+            version=version,
+            summary=request.summary,
+            definition=definition.model_dump(
+                mode="json",
+                by_alias=True,
+                exclude_none=True,
+            ),
+        )
+    except IntegrityError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="接口操作版本已存在，请刷新后重试。",
+        ) from error
+
+
+@app.delete(
+    "/api/api-operations/{operation_id}",
+    response_model=IntegrationDeleteResult,
+)
+def delete_api_operation(
+    operation_id: str,
+) -> IntegrationDeleteResult:
+    deleted, references = workspace_repository.delete_integration_module(
+        operation_id,
+        "api",
+    )
+    if references:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "接口仍被页面版本引用，不能删除："
+                + "、".join(references[:8])
+            ),
+        )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="接口操作不存在。")
+    return IntegrationDeleteResult(
+        id=operation_id,
+        deleted=True,
+        references=[],
+    )
+
+
+@app.post(
+    "/api/agent/script/generate",
+    response_model=ScriptModuleSaveRequest,
+)
+def generate_script_module(
+    request: ScriptGenerationRequest,
+) -> ScriptModuleSaveRequest:
+    generate = getattr(agent_model, "generate_script", None)
+    if generate is None:
+        raise HTTPException(
+            status_code=400,
+            detail="当前模型不支持脚本生成。",
+        )
+    existing: ScriptModuleSaveRequest | None = None
+    if request.module_id:
+        versions = workspace_repository.script_module_versions(
+            request.module_id
+        )
+        selected = next(
+            (
+                item
+                for item in versions
+                if request.base_version is None
+                or item.version == request.base_version
+            ),
+            None,
+        )
+        if selected is None:
+            raise HTTPException(
+                status_code=404,
+                detail="脚本模块版本不存在。",
+            )
+        existing = ScriptModuleSaveRequest(
+            id=selected.id,
+            base_version=selected.version,
+            summary="现有脚本",
+            title=selected.title,
+            description=selected.description,
+            source=selected.source,
+        )
+    elif request.base_version is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="新脚本不能指定 baseVersion。",
+        )
+    draft = generate(request.instruction, existing)
+    if existing is not None:
+        draft = draft.model_copy(
+            update={
+                "id": existing.id,
+                "base_version": existing.version,
+            }
+        )
+    else:
+        draft = draft.model_copy(update={"base_version": None})
+    return draft
+
+
+@app.post(
+    "/api/agent/api-operation/generate",
+    response_model=ApiOperationSaveRequest,
+)
+def generate_api_operation(
+    request: ApiOperationGenerationRequest,
+) -> ApiOperationSaveRequest:
+    generate = getattr(agent_model, "generate_api_operation", None)
+    if generate is None:
+        raise HTTPException(
+            status_code=400,
+            detail="当前模型不支持接口操作生成。",
+        )
+    existing: ApiOperationSaveRequest | None = None
+    if request.module_id:
+        versions = workspace_repository.api_operation_versions(
+            request.module_id
+        )
+        selected = next(
+            (
+                item
+                for item in versions
+                if request.base_version is None
+                or item.version == request.base_version
+            ),
+            None,
+        )
+        if selected is None:
+            raise HTTPException(
+                status_code=404,
+                detail="接口操作版本不存在。",
+            )
+        existing = ApiOperationSaveRequest(
+            id=selected.id,
+            base_version=selected.version,
+            summary="现有接口",
+            title=selected.title,
+            description=selected.description,
+            method=selected.method,
+            path=selected.path,
+            auth_mode=selected.auth_mode,
+            headers=selected.headers,
+            timeout_ms=selected.timeout_ms,
+            response_mode=selected.response_mode,
+        )
+    elif request.base_version is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="新接口不能指定 baseVersion。",
+        )
+    draft = generate(request.instruction, existing)
+    if existing is not None:
+        draft = draft.model_copy(
+            update={
+                "id": existing.id,
+                "base_version": existing.version,
+            }
+        )
+    else:
+        draft = draft.model_copy(update={"base_version": None})
+    return draft
 
 
 @app.get("/api/pages/{page_id}/versions", response_model=PageVersionList)
@@ -487,9 +833,65 @@ def component_preview_asset(
 
 @app.post("/api/export")
 def export_project(request: ProjectExportRequest) -> StreamingResponse:
+    validation = validator.validate(request.page)
+    if not validation.valid:
+        raise HTTPException(
+            status_code=409,
+            detail="；".join(issue.message for issue in validation.issues),
+        )
+    script_refs, api_refs = collect_page_integration_refs(request.page)
+    scripts = []
+    for script_id, version in sorted(script_refs):
+        item = workspace_repository.get_script_module(script_id, version)
+        if item is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"导出缺少脚本 {script_id}@{version}。",
+            )
+        scripts.append(
+            {
+                "id": item.id,
+                "version": item.version,
+                "title": item.title,
+                "compiledSource": item.compiled_source,
+            }
+        )
+    api_operations = []
+    for operation_id, version in sorted(api_refs):
+        item = workspace_repository.get_api_operation(
+            operation_id,
+            version,
+        )
+        if item is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"导出缺少接口 {operation_id}@{version}。",
+            )
+        api_operations.append(
+            ApiOperationSpec.model_validate(
+                item.model_dump(
+                    by_alias=False,
+                    exclude={"created_at"},
+                )
+            )
+        )
     _, _, tokens = workspace_repository.workspace("page_welcome")
     custom_components = []
-    for item in workspace_repository.latest_components():
+    for component_id, version in sorted(collect_component_refs(request.page)):
+        if not component_id.startswith("custom."):
+            continue
+        item = workspace_repository.get_component_version(
+            component_id,
+            version,
+        )
+        if item is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"导出缺少自定义组件 "
+                    f"{component_id}@{version}。"
+                ),
+            )
         custom_components.append(
             (
                 CustomComponentManifest.model_validate(item.manifest),
@@ -503,6 +905,11 @@ def export_project(request: ProjectExportRequest) -> StreamingResponse:
         request.page,
         tokens,
         custom_components,
+        script_modules=[
+            ScriptModuleRuntimeView.model_validate(item)
+            for item in scripts
+        ],
+        api_operations=api_operations,
     )
     filename = export_service.filename(request.page)
     return StreamingResponse(
@@ -1157,6 +1564,34 @@ def _serialize_result(result: AgentRunResult) -> dict:
         by_alias=True,
         exclude_none=True,
     )
+
+
+def _resolve_module_version(
+    *,
+    existing_versions: list[str],
+    base_version: str | None,
+    kind: str,
+) -> str:
+    if not existing_versions:
+        if base_version is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"新{kind}不能指定 baseVersion。",
+            )
+        return "1.0.0"
+    latest = existing_versions[0]
+    if base_version is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{kind}已存在，修改时必须提供当前版本 {latest}。",
+        )
+    if base_version != latest:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{kind}版本冲突，当前最新版本为 {latest}。",
+        )
+    major, minor, patch = (int(part) for part in latest.split("."))
+    return f"{major}.{minor}.{patch + 1}"
 
 
 def _component_view(

@@ -1,16 +1,29 @@
-import { onBeforeUnmount, reactive, ref, watch, type Ref } from "vue";
+import {
+  onBeforeUnmount,
+  reactive,
+  ref,
+  toValue,
+  watch,
+  type MaybeRefOrGetter,
+  type Ref,
+} from "vue";
 
+import { executeApiOperation } from "@/runtime/apiRuntime";
 import {
   evaluateExpression,
+  evaluateValue,
   filterMockRows,
   matchesCondition,
   setValueAtPath,
 } from "@/runtime/expression";
+import { ScriptRuntime } from "@/runtime/scriptRuntime";
 import { resolveComponentProps } from "@/registry/components";
 import type {
   ActionSpec,
+  ApiOperationSpec,
   ComponentNode,
   PageDocument,
+  ScriptModuleRuntime,
 } from "@/types/page";
 
 export type RuntimeScope = Record<string, unknown>;
@@ -34,6 +47,12 @@ export interface RuntimeModal {
   message: string;
 }
 
+export interface PageRuntimeOptions {
+  apiOperations?: MaybeRefOrGetter<ApiOperationSpec[]>;
+  scriptModules?: MaybeRefOrGetter<ScriptModuleRuntime[]>;
+  scriptTimeoutMs?: number;
+}
+
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
@@ -42,13 +61,19 @@ function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 }
 
-export function usePageRuntime(page: Ref<PageDocument>) {
+export function usePageRuntime(
+  page: Ref<PageDocument>,
+  options: PageRuntimeOptions = {},
+) {
   const state = reactive<Record<string, unknown>>(clone(page.value.state));
   const logs = ref<RuntimeLogEntry[]>([]);
   const toast = ref<RuntimeToast | null>(null);
   const modal = ref<RuntimeModal | null>(null);
 
   let toastTimer: number | undefined;
+  let scriptRuntime: ScriptRuntime | null = null;
+  let runtimeEpoch = 0;
+  const activeRequests = new Set<AbortController>();
 
   function addLog(
     action: string,
@@ -134,20 +159,216 @@ export function usePageRuntime(page: Ref<PageDocument>) {
     }, 2600);
   }
 
+  function evaluateRuntimeValue(
+    value: unknown,
+    scope: RuntimeScope,
+  ): unknown {
+    return evaluateValue(value, { ...scope, state });
+  }
+
+  function setOptionalState(
+    params: Record<string, unknown>,
+    key: string,
+    value: unknown,
+  ): void {
+    const path = String(params[key] ?? "").trim();
+    if (path) {
+      setValueAtPath(state, path, value);
+    }
+  }
+
+  async function runScriptAction(
+    action: ActionSpec,
+    scope: RuntimeScope,
+    epoch: number,
+  ): Promise<boolean> {
+    const scriptId = String(action.params.scriptId ?? "").trim();
+    const scriptVersion = String(
+      action.params.scriptVersion ?? "",
+    ).trim();
+    const modules = toValue(options.scriptModules ?? []);
+    const module = modules.find(
+      (item) =>
+        item.id === scriptId && item.version === scriptVersion,
+    );
+    if (!module) {
+      const message =
+        `脚本 ${scriptId || "(未指定)"}@${scriptVersion || "(未指定)"} 不存在。`;
+      setOptionalState(action.params, "errorPath", message);
+      addLog("runScript", message, "error");
+      return false;
+    }
+    setOptionalState(action.params, "loadingPath", true);
+    try {
+      scriptRuntime ??= new ScriptRuntime();
+      const input = evaluateRuntimeValue(
+        action.params.input ?? {},
+        scope,
+      );
+      const result = await scriptRuntime.execute(
+        module.compiledSource,
+        input,
+        options.scriptTimeoutMs ?? 4_000,
+      );
+      if (epoch !== runtimeEpoch) {
+        return false;
+      }
+      setOptionalState(
+        action.params,
+        "resultPath",
+        result === undefined ? null : result,
+      );
+      addLog("runScript", `已执行脚本 ${module.id}@${module.version}`, "success");
+      return true;
+    } catch (error) {
+      if (epoch !== runtimeEpoch) {
+        return false;
+      }
+      const message =
+        error instanceof Error ? error.message : "脚本执行失败。";
+      setOptionalState(action.params, "errorPath", message);
+      addLog("runScript", message, "error");
+      return false;
+    } finally {
+      if (epoch === runtimeEpoch) {
+        setOptionalState(action.params, "loadingPath", false);
+      }
+    }
+  }
+
+  async function runLiveRequest(
+    action: ActionSpec,
+    scope: RuntimeScope,
+    epoch: number,
+  ): Promise<boolean> {
+    const operationId = String(
+      action.params.operationId ?? "",
+    ).trim();
+    const operationVersion = String(
+      action.params.operationVersion ?? "",
+    ).trim();
+    const operation = toValue(options.apiOperations ?? []).find(
+      (item) =>
+        item.id === operationId && item.version === operationVersion,
+    );
+    if (!operation) {
+      const message =
+        `接口 ${operationId || "(未指定)"}@${operationVersion || "(未指定)"} 不存在。`;
+      setOptionalState(action.params, "errorPath", message);
+      addLog("request", message, "error");
+      return false;
+    }
+
+    setOptionalState(action.params, "loadingPath", true);
+    const controller = new AbortController();
+    activeRequests.add(controller);
+    try {
+      const result = await executeApiOperation({
+        operation,
+        pathParams: evaluateRuntimeValue(
+          action.params.pathParams ?? {},
+          scope,
+        ) as Record<string, unknown>,
+        query: evaluateRuntimeValue(
+          action.params.query ?? {},
+          scope,
+        ) as Record<string, unknown>,
+        body: evaluateRuntimeValue(action.params.body, scope),
+        headers: evaluateRuntimeValue(
+          action.params.headers ?? {},
+          scope,
+        ) as Record<string, unknown>,
+        token: evaluateRuntimeValue(action.params.token, scope),
+        signal: controller.signal,
+      });
+      if (epoch !== runtimeEpoch) {
+        return false;
+      }
+      const resultPath = String(
+        action.params.resultPath || "requestResult",
+      );
+      setValueAtPath(state, resultPath, result);
+      addLog(
+        "request",
+        `${operation.id}@${operation.version} 请求成功`,
+        "success",
+      );
+      return true;
+    } catch (error) {
+      if (epoch !== runtimeEpoch) {
+        return false;
+      }
+      const message =
+        error instanceof Error ? error.message : "接口请求失败。";
+      setOptionalState(action.params, "errorPath", message);
+      addLog("request", message, "error");
+      return false;
+    } finally {
+      activeRequests.delete(controller);
+      if (epoch === runtimeEpoch) {
+        setOptionalState(action.params, "loadingPath", false);
+      }
+    }
+  }
+
+  async function runMockRequest(
+    action: ActionSpec,
+    scope: RuntimeScope,
+    epoch: number,
+  ): Promise<boolean> {
+    const requestId = String(action.params.requestId ?? "request");
+    const mock =
+      action.params.mock &&
+      typeof action.params.mock === "object" &&
+      !Array.isArray(action.params.mock)
+        ? (action.params.mock as Record<string, unknown>)
+        : null;
+
+    if (!mock) {
+      const message =
+        `请求 ${requestId} 没有配置接口引用或模拟响应。`;
+      setOptionalState(action.params, "errorPath", message);
+      addLog("request", message, "error");
+      return false;
+    }
+
+    const source = evaluate(mock.source, scope);
+    const query = evaluate(mock.query, scope);
+    const delay = Math.min(
+      Math.max(Number(mock.delay ?? 260), 0),
+      3000,
+    );
+    addLog("request", `开始模拟请求 ${requestId}`);
+    await wait(delay);
+    if (epoch !== runtimeEpoch) {
+      return false;
+    }
+    const rows = filterMockRows(source, mock.fields, query);
+    const resultPath = String(action.params.resultPath ?? "requestResult");
+    setValueAtPath(state, resultPath, rows);
+    addLog("request", `${requestId} 返回 ${rows.length} 条数据`, "success");
+    return true;
+  }
+
   async function executeAction(
     action: ActionSpec,
     scope: RuntimeScope,
-  ): Promise<void> {
+    epoch = runtimeEpoch,
+  ): Promise<boolean> {
+    if (epoch !== runtimeEpoch) {
+      return false;
+    }
     switch (action.type) {
       case "setState": {
         const path = String(action.params.path ?? "");
         const value = evaluate(action.params.value, scope);
         if (setValueAtPath(state, path, value)) {
           addLog("setState", `${path} 已更新`);
+          return true;
         } else {
           addLog("setState", `状态路径 ${path} 无效`, "error");
+          return false;
         }
-        return;
       }
 
       case "sequence": {
@@ -155,42 +376,24 @@ export function usePageRuntime(page: Ref<PageDocument>) {
           ? (action.params.actions as ActionSpec[])
           : [];
         for (const nestedAction of actions) {
-          await executeAction(nestedAction, scope);
+          if (!(await executeAction(nestedAction, scope, epoch))) {
+            return false;
+          }
         }
-        return;
+        return true;
       }
 
       case "request": {
-        const requestId = String(action.params.requestId ?? "request");
-        const mock =
-          action.params.mock &&
-          typeof action.params.mock === "object" &&
-          !Array.isArray(action.params.mock)
-            ? (action.params.mock as Record<string, unknown>)
-            : null;
+        const hasOperation =
+          action.params.operationId !== undefined ||
+          action.params.operationVersion !== undefined;
+        return hasOperation
+          ? runLiveRequest(action, scope, epoch)
+          : runMockRequest(action, scope, epoch);
+      }
 
-        if (!mock) {
-          addLog(
-            "request",
-            `请求 ${requestId} 没有配置模拟响应，M2 暂不执行真实网络请求。`,
-            "error",
-          );
-          return;
-        }
-
-        const source = evaluate(mock.source, scope);
-        const query = evaluate(mock.query, scope);
-        const delay = Math.min(
-          Math.max(Number(mock.delay ?? 260), 0),
-          3000,
-        );
-        addLog("request", `开始模拟请求 ${requestId}`);
-        await wait(delay);
-        const rows = filterMockRows(source, mock.fields, query);
-        const resultPath = String(action.params.resultPath ?? "requestResult");
-        setValueAtPath(state, resultPath, rows);
-        addLog("request", `${requestId} 返回 ${rows.length} 条数据`, "success");
-        return;
+      case "runScript": {
+        return runScriptAction(action, scope, epoch);
       }
 
       case "navigate": {
@@ -200,8 +403,9 @@ export function usePageRuntime(page: Ref<PageDocument>) {
         if (target) {
           window.history.pushState({}, "", target);
           addLog("navigate", `已导航至 ${target}`);
+          return true;
         }
-        return;
+        return false;
       }
 
       case "showToast": {
@@ -210,7 +414,7 @@ export function usePageRuntime(page: Ref<PageDocument>) {
         );
         showToast(message, "success");
         addLog("showToast", message);
-        return;
+        return true;
       }
 
       case "openModal": {
@@ -219,6 +423,7 @@ export function usePageRuntime(page: Ref<PageDocument>) {
           message: String(evaluate(action.params.message, scope) ?? ""),
         };
         addLog("openModal", `已打开弹窗：${modal.value.title}`);
+        return true;
       }
     }
   }
@@ -239,8 +444,11 @@ export function usePageRuntime(page: Ref<PageDocument>) {
     }
 
     const eventScope = { ...scope, event: payload };
+    const epoch = runtimeEpoch;
     for (const action of actions) {
-      await executeAction(action, eventScope);
+      if (!(await executeAction(action, eventScope, epoch))) {
+        break;
+      }
     }
   }
 
@@ -253,6 +461,13 @@ export function usePageRuntime(page: Ref<PageDocument>) {
   }
 
   function resetRuntime(): void {
+    runtimeEpoch += 1;
+    for (const controller of activeRequests) {
+      controller.abort();
+    }
+    activeRequests.clear();
+    scriptRuntime?.dispose();
+    scriptRuntime = null;
     for (const key of Object.keys(state)) {
       delete state[key];
     }
@@ -272,6 +487,10 @@ export function usePageRuntime(page: Ref<PageDocument>) {
     if (toastTimer !== undefined) {
       window.clearTimeout(toastTimer);
     }
+    for (const controller of activeRequests) {
+      controller.abort();
+    }
+    scriptRuntime?.dispose();
   });
 
   return {

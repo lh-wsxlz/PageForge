@@ -1,4 +1,9 @@
-import type { DesignTokenAsset, PageDocument } from "@/types/page";
+import type {
+  ApiOperationSpec,
+  DesignTokenAsset,
+  PageDocument,
+  ScriptModuleRuntime,
+} from "@/types/page";
 
 export interface WorkspaceResponse {
   projectId: string;
@@ -8,6 +13,8 @@ export interface WorkspaceResponse {
   customPresets: import("@/types/page").ComponentPreset[];
   hiddenPresetIds: string[];
   designTokens: DesignTokenAsset[];
+  scriptModules: ScriptModuleRuntime[];
+  apiOperations: ApiOperationSpec[];
 }
 
 export interface PageSaveResult {

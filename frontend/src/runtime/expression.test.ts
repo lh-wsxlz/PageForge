@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   evaluateExpression,
+  evaluateValue,
   filterMockRows,
   matchesCondition,
   setValueAtPath,
@@ -41,6 +42,22 @@ describe("runtime expressions", () => {
         scope,
       ),
     ).toBe(false);
+  });
+
+  it("evaluates nested script and API input without mutating the template", () => {
+    const template = {
+      username: "$state.username",
+      options: { remember: "$state.remember" },
+    };
+    const scope = {
+      state: { username: "lin", remember: true },
+    };
+
+    expect(evaluateValue(template, scope)).toEqual({
+      username: "lin",
+      options: { remember: true },
+    });
+    expect(template.username).toBe("$state.username");
   });
 
   it("filters mocked request rows by configured fields", () => {

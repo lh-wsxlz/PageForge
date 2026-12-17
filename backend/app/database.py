@@ -14,6 +14,8 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    inspect,
+    text,
 )
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import (
@@ -23,6 +25,7 @@ from sqlalchemy.orm import (
     mapped_column,
     sessionmaker,
 )
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.pool import StaticPool
 
 
@@ -120,6 +123,11 @@ class ComponentVersionRecord(Base):
         default=False,
         nullable=False,
     )
+    archived: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
         default=utcnow,
@@ -177,6 +185,43 @@ class DesignTokenRecord(Base):
         DateTime,
         default=utcnow,
         onupdate=utcnow,
+        nullable=False,
+    )
+
+
+class IntegrationModuleRecord(Base):
+    __tablename__ = "integration_module_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "module_id",
+            "version",
+            name="uq_integration_module_version",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    module_id: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    version: Mapped[str] = mapped_column(String(40), nullable=False)
+    title: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(String(500), nullable=False)
+    definition: Mapped[dict] = mapped_column(JSON, nullable=False)
+    source: Mapped[str | None] = mapped_column(
+        Text().with_variant(LONGTEXT(), "mysql"),
+        nullable=True,
+    )
+    compiled_source: Mapped[str | None] = mapped_column(
+        Text().with_variant(LONGTEXT(), "mysql"),
+        nullable=True,
+    )
+    archived: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
         nullable=False,
     )
 
@@ -253,6 +298,86 @@ class MemoryRecord(Base):
     )
 
 
+_COLUMN_MIGRATIONS: tuple[
+    tuple[int, str, str, str, str],
+    ...,
+] = (
+    (
+        1,
+        "integration_module_versions.archived",
+        "integration_module_versions",
+        "archived",
+        "BOOLEAN NOT NULL DEFAULT 0",
+    ),
+    (
+        2,
+        "component_versions.archived",
+        "component_versions",
+        "archived",
+        "BOOLEAN NOT NULL DEFAULT 0",
+    ),
+)
+
+
+def _apply_schema_migrations(engine: Engine) -> None:
+    """Apply the small ordered schema migrations needed by existing databases.
+
+    ``create_all`` creates missing tables but never evolves existing ones. The
+    project already ships with SQLAlchemy and does not require Alembic, so this
+    runner records each idempotent migration before the application serves
+    requests. Fresh databases already contain these columns and are simply
+    stamped as migrated.
+    """
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                "version INTEGER NOT NULL PRIMARY KEY, "
+                "name VARCHAR(180) NOT NULL, "
+                "applied_at DATETIME NOT NULL)"
+            )
+        )
+        applied = {
+            int(row[0])
+            for row in connection.execute(
+                text("SELECT version FROM schema_migrations")
+            )
+        }
+        for version, name, table_name, column_name, column_ddl in (
+            _COLUMN_MIGRATIONS
+        ):
+            if version in applied:
+                continue
+            inspector = inspect(connection)
+            if inspector.has_table(table_name):
+                columns = {
+                    column["name"]
+                    for column in inspector.get_columns(table_name)
+                }
+                if column_name not in columns:
+                    quote = connection.dialect.identifier_preparer.quote
+                    connection.execute(
+                        text(
+                            f"ALTER TABLE {quote(table_name)} "
+                            f"ADD COLUMN {quote(column_name)} "
+                            f"{column_ddl}"
+                        )
+                    )
+            connection.execute(
+                text(
+                    "INSERT INTO schema_migrations "
+                    "(version, name, applied_at) "
+                    "VALUES (:version, :name, :applied_at)"
+                ),
+                {
+                    "version": version,
+                    "name": name,
+                    "applied_at": utcnow(),
+                },
+            )
+
+
 class Database:
     def __init__(self, url: str) -> None:
         parsed = make_url(url)
@@ -276,6 +401,7 @@ class Database:
             **engine_args,
         )
         Base.metadata.create_all(self.engine)
+        _apply_schema_migrations(self.engine)
         self.sessions = sessionmaker(
             self.engine,
             expire_on_commit=False,

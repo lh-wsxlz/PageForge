@@ -94,7 +94,14 @@ export async function exportProject(
     body: JSON.stringify({ page }),
   });
   if (!response.ok) {
-    throw new Error(`导出失败（${response.status}）`);
+    const body = (await response.json().catch(() => null)) as
+      | { detail?: unknown }
+      | null;
+    throw new Error(
+      typeof body?.detail === "string"
+        ? body.detail
+        : `导出失败（${response.status}）`,
+    );
   }
   const disposition = response.headers.get("Content-Disposition") ?? "";
   const match = /filename="([^"]+)"/.exec(disposition);

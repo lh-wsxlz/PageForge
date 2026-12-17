@@ -274,6 +274,16 @@ class PagePatchApplier:
             )
         if operation.node.component_id not in manifests:
             self._error("unknown_component", f"{path}.node.componentId")
+        active_manifest = manifests[operation.node.component_id]
+        if operation.node.component_version != active_manifest["version"]:
+            self._error(
+                "unsupported_component_version",
+                f"{path}.node.componentVersion",
+                (
+                    f"New nodes must use active component version "
+                    f"'{active_manifest['version']}'."
+                ),
+            )
 
         node = self._node_from_draft(page, operation.node)
         target_location = _location(page.root, target_id)

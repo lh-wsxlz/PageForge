@@ -3,7 +3,11 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
+from pydantic import ValidationError
+
 from app.schemas.page import (
+    ActionSpec,
+    ActionType,
     ComponentNode,
     PageDocument,
     ValidationIssue,
@@ -12,7 +16,13 @@ from app.schemas.page import (
 from app.services.component_registry import (
     load_component_manifests,
 )
-from app.services.live_assets import runtime_components, runtime_presets
+from app.services.live_assets import (
+    runtime_api_operations,
+    runtime_component_versions,
+    runtime_components,
+    runtime_presets,
+    runtime_script_modules,
+)
 
 
 def walk_nodes(node: ComponentNode, path: str = "root") -> Iterator[tuple[str, ComponentNode]]:
@@ -29,9 +39,18 @@ class PageValidator:
         issues: list[ValidationIssue] = []
         nodes: dict[str, ComponentNode] = {}
         manifests = runtime_components()
+        versioned_manifests = runtime_component_versions()
         presets = {
             preset["id"]: preset
             for preset in runtime_presets()
+        }
+        script_versions = {
+            (item.id, item.version)
+            for item in runtime_script_modules()
+        }
+        api_versions = {
+            (item.id, item.version)
+            for item in runtime_api_operations()
         }
 
         if page.target != "vue3":
@@ -64,8 +83,22 @@ class PageValidator:
             else:
                 nodes[node.id] = node
 
-            manifest = manifests.get(node.component_id)
+            manifest = versioned_manifests.get(
+                (node.component_id, node.component_version)
+            )
             if manifest is None:
+                if node.component_id in manifests:
+                    issues.append(
+                        ValidationIssue(
+                            code="unsupported_component_version",
+                            path=f"{path}.componentVersion",
+                            message=(
+                                f"Component '{node.component_id}' has no "
+                                f"registered version '{node.component_version}'."
+                            ),
+                        )
+                    )
+                    continue
                 issues.append(
                     ValidationIssue(
                         code="unknown_component",
@@ -76,19 +109,6 @@ class PageValidator:
                     )
                 )
                 continue
-
-            if node.component_version != manifest["version"]:
-                issues.append(
-                    ValidationIssue(
-                        code="unsupported_component_version",
-                        path=f"{path}.componentVersion",
-                        message=(
-                            f"Component '{node.component_id}' requires version "
-                            f"'{manifest['version']}', received "
-                            f"'{node.component_version}'."
-                        ),
-                    )
-                )
 
             if node.children and not manifest["acceptsChildren"]:
                 issues.append(
@@ -151,6 +171,13 @@ class PageValidator:
         for event_key in page.behaviors.events:
             node_id, separator, event_name = event_key.partition(".")
             path = f"behaviors.events['{event_key}']"
+            self._validate_actions(
+                page.behaviors.events[event_key],
+                path,
+                script_versions,
+                api_versions,
+                issues,
+            )
             if not separator or not node_id or not event_name:
                 issues.append(
                     ValidationIssue(
@@ -186,6 +213,186 @@ class PageValidator:
                 )
 
         return ValidationResult(valid=not issues, issues=issues)
+
+    def _validate_actions(
+        self,
+        actions: list[ActionSpec],
+        path: str,
+        script_versions: set[tuple[str, str]],
+        api_versions: set[tuple[str, str]],
+        issues: list[ValidationIssue],
+    ) -> None:
+        for index, action in enumerate(actions):
+            self._validate_action(
+                action,
+                f"{path}[{index}]",
+                script_versions,
+                api_versions,
+                issues,
+            )
+
+    def _validate_action(
+        self,
+        action: ActionSpec,
+        path: str,
+        script_versions: set[tuple[str, str]],
+        api_versions: set[tuple[str, str]],
+        issues: list[ValidationIssue],
+    ) -> None:
+        params = action.params
+        if action.type == ActionType.RUN_SCRIPT:
+            self._validate_module_reference(
+                params,
+                id_key="scriptId",
+                version_key="scriptVersion",
+                catalog=script_versions,
+                kind="脚本",
+                path=path,
+                issues=issues,
+            )
+            return
+
+        if action.type == ActionType.REQUEST:
+            has_operation = (
+                "operationId" in params or "operationVersion" in params
+            )
+            if has_operation:
+                self._validate_module_reference(
+                    params,
+                    id_key="operationId",
+                    version_key="operationVersion",
+                    catalog=api_versions,
+                    kind="接口",
+                    path=path,
+                    issues=issues,
+                )
+            elif not isinstance(params.get("mock"), dict):
+                issues.append(
+                    ValidationIssue(
+                        code="request_target_missing",
+                        path=path,
+                        message=(
+                            "请求动作必须引用带版本的接口，或配置旧版 mock。"
+                        ),
+                    )
+                )
+            headers = params.get("headers")
+            if isinstance(headers, dict):
+                forbidden = {
+                    "authorization",
+                    "proxy-authorization",
+                    "cookie",
+                    "set-cookie",
+                    "host",
+                }
+                protected = [
+                    str(name)
+                    for name in headers
+                    if str(name).casefold() in forbidden
+                ]
+                if protected:
+                    issues.append(
+                        ValidationIssue(
+                            code="managed_header_override",
+                            path=f"{path}.params.headers",
+                            message=(
+                                "请求动作不能覆盖由认证模式管理的请求头："
+                                + "、".join(protected)
+                            ),
+                        )
+                    )
+            if "token" in params:
+                token = params.get("token")
+                if (
+                    not isinstance(token, str)
+                    or not token.strip().startswith(("$state.", "$event."))
+                ):
+                    issues.append(
+                        ValidationIssue(
+                            code="inline_secret",
+                            path=f"{path}.params.token",
+                            message=(
+                                "Bearer Token 必须来自运行时表达式，"
+                                "不能将永久密钥写入页面。"
+                            ),
+                        )
+                    )
+            return
+
+        if action.type != ActionType.SEQUENCE:
+            return
+        nested = params.get("actions")
+        if not isinstance(nested, list):
+            issues.append(
+                ValidationIssue(
+                    code="invalid_sequence_actions",
+                    path=f"{path}.params.actions",
+                    message="顺序动作的 actions 必须是数组。",
+                )
+            )
+            return
+        for index, item in enumerate(nested):
+            try:
+                parsed = ActionSpec.model_validate(item)
+            except ValidationError:
+                issues.append(
+                    ValidationIssue(
+                        code="invalid_nested_action",
+                        path=f"{path}.params.actions[{index}]",
+                        message="嵌套动作不符合 ActionSpec。",
+                    )
+                )
+                continue
+            self._validate_action(
+                parsed,
+                f"{path}.params.actions[{index}]",
+                script_versions,
+                api_versions,
+                issues,
+            )
+
+    @staticmethod
+    def _validate_module_reference(
+        params: dict[str, Any],
+        *,
+        id_key: str,
+        version_key: str,
+        catalog: set[tuple[str, str]],
+        kind: str,
+        path: str,
+        issues: list[ValidationIssue],
+    ) -> None:
+        module_id = params.get(id_key)
+        version = params.get(version_key)
+        if not isinstance(module_id, str) or not module_id.strip():
+            issues.append(
+                ValidationIssue(
+                    code="module_id_missing",
+                    path=f"{path}.params.{id_key}",
+                    message=f"{kind}动作缺少模块 ID。",
+                )
+            )
+            return
+        if not isinstance(version, str) or not version.strip():
+            issues.append(
+                ValidationIssue(
+                    code="module_version_missing",
+                    path=f"{path}.params.{version_key}",
+                    message=f"{kind}动作必须固定引用精确版本。",
+                )
+            )
+            return
+        if (module_id.strip(), version.strip()) not in catalog:
+            issues.append(
+                ValidationIssue(
+                    code="unknown_module_version",
+                    path=f"{path}.params.{id_key}",
+                    message=(
+                        f"{kind} '{module_id.strip()}' 的版本 "
+                        f"'{version.strip()}' 不存在。"
+                    ),
+                )
+            )
 
     def _validate_props(
         self,

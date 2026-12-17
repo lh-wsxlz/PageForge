@@ -46,13 +46,11 @@ export const hiddenBuiltinPresetIds = ref<string[]>(
 );
 
 export const allComponentPresets = computed(() => {
-  const hidden = new Set(hiddenBuiltinPresetIds.value);
   const overrides = new Map(
     customComponentPresets.value.map((preset) => [preset.id, preset]),
   );
   return [
     ...builtinComponentPresets
-      .filter((preset) => !hidden.has(preset.id))
       .map((preset) => overrides.get(preset.id) ?? preset),
     ...customComponentPresets.value.filter(
       (preset) =>
@@ -86,10 +84,22 @@ export function getPresetById(
   if (custom) {
     return custom;
   }
-  if (hiddenBuiltinPresetIds.value.includes(presetId)) {
-    return undefined;
-  }
   return builtinComponentPresets.find((preset) => preset.id === presetId);
+}
+
+export function isBuiltinPreset(presetId: string): boolean {
+  return builtinComponentPresets.some(
+    (preset) => preset.id === presetId,
+  );
+}
+
+export function isBuiltinPresetModified(presetId: string): boolean {
+  return (
+    isBuiltinPreset(presetId) &&
+    customComponentPresets.value.some(
+      (preset) => preset.id === presetId,
+    )
+  );
 }
 
 export function getDefaultProps(
@@ -110,10 +120,11 @@ export function hasStoredPresetAssets(): boolean {
 
 export function hydrateComponentPresetAssets(
   presets: ComponentPreset[],
-  hiddenIds: string[],
+  _hiddenIds: string[],
 ): void {
   customComponentPresets.value = clone(presets);
-  hiddenBuiltinPresetIds.value = [...new Set(hiddenIds)];
+  // Built-in presets are stable defaults and can never be hidden or deleted.
+  hiddenBuiltinPresetIds.value = [];
   if (typeof localStorage !== "undefined") {
     localStorage.setItem(
       CUSTOM_PRESETS_KEY,
@@ -175,28 +186,36 @@ export function upsertComponentPreset(preset: ComponentPreset): void {
   }
 }
 
-export function removeComponentPreset(presetId: string): void {
-  const isBuiltin = builtinComponentPresets.some(
-    (preset) => preset.id === presetId,
-  );
+export function removeComponentPreset(presetId: string): boolean {
+  if (isBuiltinPreset(presetId)) {
+    return false;
+  }
   customComponentPresets.value = customComponentPresets.value.filter(
     (preset) => preset.id !== presetId,
   );
-  if (isBuiltin) {
-    hiddenBuiltinPresetIds.value = [
-      ...new Set([...hiddenBuiltinPresetIds.value, presetId]),
-    ];
-  }
   if (typeof localStorage !== "undefined") {
     localStorage.setItem(
       CUSTOM_PRESETS_KEY,
       JSON.stringify(customComponentPresets.value),
     );
+  }
+  return true;
+}
+
+export function resetBuiltinPreset(presetId: string): boolean {
+  if (!isBuiltinPreset(presetId)) {
+    return false;
+  }
+  customComponentPresets.value = customComponentPresets.value.filter(
+    (preset) => preset.id !== presetId,
+  );
+  if (typeof localStorage !== "undefined") {
     localStorage.setItem(
-      HIDDEN_PRESETS_KEY,
-      JSON.stringify(hiddenBuiltinPresetIds.value),
+      CUSTOM_PRESETS_KEY,
+      JSON.stringify(customComponentPresets.value),
     );
   }
+  return true;
 }
 
 export function registerCustomComponentManifest(

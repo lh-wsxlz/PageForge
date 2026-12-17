@@ -105,7 +105,12 @@ try {
   );
 
   await page.getByRole("button", { name: "编辑画布" }).click();
-  await page.getByRole("tab", { name: "预设" }).click();
+  await page
+    .locator(".catalog-component")
+    .filter({ hasText: "输入框" })
+    .first()
+    .locator(".catalog-item")
+    .click();
   const searchInputPreset = page
     .locator(".preset-card")
     .filter({ hasText: "搜索输入框" })
@@ -125,7 +130,12 @@ try {
   await radiusField.press("Tab");
   await page.waitForTimeout(350);
 
-  await page.getByRole("button", { name: "从当前实例新建" }).click();
+  await page
+    .locator(".catalog-component")
+    .filter({ hasText: "输入框" })
+    .first()
+    .getByRole("button", { name: "从当前实例添加" })
+    .click();
   await page.getByPlaceholder("例如：订单筛选栏").fill("E2E 搜索框");
   await page.getByRole("button", { name: "创建预设" }).click();
   const createdPreset = page
@@ -144,10 +154,10 @@ try {
     "The Vue export action is not visible.",
   );
 
-  await page.getByRole("tab", { name: "Token" }).click();
-  await page.getByLabel("Token 名称").fill("E2E 强调色");
-  await page.getByLabel("Token ID").fill("color.e2e");
-  await page.getByLabel("Token 值").fill("#ff6a3d");
+  await page.getByRole("tab", { name: "样式变量" }).click();
+  await page.getByLabel("样式变量名称").fill("E2E 强调色");
+  await page.getByLabel("样式变量 ID").fill("color.e2e");
+  await page.getByLabel("样式变量值").fill("#ff6a3d");
   await page.getByRole("button", { name: "添加", exact: true }).click();
   await page.getByText("E2E 强调色", { exact: true }).waitFor();
   await page.getByRole("tab", { name: "组件" }).click();

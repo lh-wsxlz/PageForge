@@ -8,11 +8,13 @@ const props = defineProps<{
   canMoveUp: boolean;
   canMoveDown: boolean;
   canDuplicate: boolean;
+  canCreatePreset: boolean;
   canDelete: boolean;
 }>();
 
 const emit = defineEmits<{
   edit: [];
+  createPreset: [];
   moveUp: [];
   moveDown: [];
   duplicate: [];
@@ -39,6 +41,14 @@ onMounted(() => {
       <div class="node-context-menu__title">{{ nodeTitle }}</div>
       <button ref="firstButton" type="button" role="menuitem" @click="emit('edit')">
         编辑属性
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        :disabled="!canCreatePreset"
+        @click="emit('createPreset')"
+      >
+        保存为预设
       </button>
       <button
         type="button"

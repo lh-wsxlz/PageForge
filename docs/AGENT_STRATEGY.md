@@ -184,6 +184,7 @@ START
 - 当前完整结构化页面，包括节点、属性、样式、绑定和事件。
 - 已安装组件清单、版本、属性、事件和子节点约束。
 - 可用组件预设、Design Token 和结构化样式规则。
+- 可用脚本模块和接口操作的精确 ID/版本目录；模型只能引用目录中真实存在的版本。
 - 页面 Revision、选中节点和最多 8 条相关记忆。
 
 ### 组件与预设检索
@@ -211,6 +212,7 @@ Gate 由普通代码执行：
 
 - 修改任务必须有 Patch，Patch 必须基于当前工作副本 Revision。
 - `PagePatchApplier.apply()` 执行结构校验和整页语义校验。
+- `runScript` 必须引用已存在的 `scriptId + scriptVersion`；`request` 必须引用已存在的 `operationId + operationVersion`，或兼容旧版 `mock`。缺少版本或版本不存在会阻止页面写入。
 - 没有实际变化、只读任务提交修改、Patch 校验失败都会被拦截。
 - 未达 `maxAttempts` 时把问题列表交给 Executor 返工。
 

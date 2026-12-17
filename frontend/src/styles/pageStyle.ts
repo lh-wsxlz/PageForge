@@ -226,6 +226,9 @@ export function structuredStyleToCss(
     if (layout.wrap) {
       css.flexWrap = layout.wrap;
     }
+    if (layout.gridColumns) {
+      css.gridTemplateColumns = layout.gridColumns;
+    }
     if (layout.align) {
       css.alignItems = alignmentValues[layout.align];
     }

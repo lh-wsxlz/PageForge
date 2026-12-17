@@ -635,3 +635,36 @@ def test_provider_error_message_is_preserved_without_response_body_dump():
     assert "insufficient_quota" in message
     assert "Free quota exhausted." in message
     assert "must-not-surface" not in message
+
+
+def test_chat_adapter_generates_structured_script_draft() -> None:
+    completions = ScriptedCompletions(
+        [
+            tool_call(
+                "submit_script_module",
+                {
+                    "id": "script.login-validation",
+                    "summary": "创建登录校验脚本",
+                    "title": "登录校验",
+                    "description": "校验输入。",
+                    "source": (
+                        "export async function run(input: "
+                        "Record<string, unknown>): Promise<unknown> { "
+                        "return { ok: Boolean(input.username) }; }"
+                    ),
+                },
+                "script-draft-1",
+            )
+        ]
+    )
+    model = ChatModelAdapter("test-model", completions)
+
+    draft = model.generate_script("校验登录输入")
+
+    assert draft.id == "script.login-validation"
+    assert draft.base_version is None
+    assert "export async function run" in draft.source
+    assert completions.requests[0]["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "submit_script_module"},
+    }

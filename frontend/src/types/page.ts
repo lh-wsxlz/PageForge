@@ -87,6 +87,7 @@ export interface LayoutStyle {
   shrink?: number;
   basis?: string;
   wrap?: "nowrap" | "wrap" | "wrap-reverse";
+  gridColumns?: string;
   position?: "static" | "relative" | "absolute" | "sticky";
   top?: string;
   right?: string;
@@ -142,6 +143,7 @@ export interface ComponentNode {
 export type ActionType =
   | "setState"
   | "request"
+  | "runScript"
   | "navigate"
   | "showToast"
   | "openModal"
@@ -150,6 +152,26 @@ export type ActionType =
 export interface ActionSpec {
   type: ActionType;
   params: Record<string, unknown>;
+}
+
+export interface ApiOperationSpec {
+  id: string;
+  version: string;
+  title: string;
+  description: string;
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  path: string;
+  authMode: "none" | "cookie" | "bearer";
+  headers: Record<string, string>;
+  timeoutMs: number;
+  responseMode: "json" | "text";
+}
+
+export interface ScriptModuleRuntime {
+  id: string;
+  version: string;
+  title: string;
+  compiledSource: string;
 }
 
 export interface BehaviorSpec {

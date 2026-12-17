@@ -20,6 +20,7 @@ import {
 import AgentStudio from "@/components/AgentStudio.vue";
 import ComponentStudio from "@/components/ComponentStudio.vue";
 import DesignTokenPanel from "@/components/DesignTokenPanel.vue";
+import IntegrationStudio from "@/components/IntegrationStudio.vue";
 import NodeContextMenu from "@/components/NodeContextMenu.vue";
 import PageRenderer from "@/components/PageRenderer.vue";
 import PresetEditorModal from "@/components/PresetEditorModal.vue";
@@ -37,10 +38,12 @@ import {
   getComponentDefinition,
   getNodeShortName,
   getNodeTypeLabel,
-  hasStoredPresetAssets,
   hiddenBuiltinPresetIds,
   hydrateComponentPresetAssets,
+  isBuiltinPreset,
+  isBuiltinPresetModified,
   registerCustomComponentManifest,
+  resetBuiltinPreset,
   removeCustomComponentManifest,
   removeComponentPreset,
   upsertComponentPreset,
@@ -48,7 +51,6 @@ import {
 import {
   designTokenCssVariables,
   designTokens,
-  hasStoredDesignTokens,
   hydrateDesignTokens,
   removeDesignToken,
   upsertDesignToken,
@@ -57,12 +59,14 @@ import { usePageRuntime } from "@/runtime/usePageRuntime";
 import type { AgentRunResult } from "@/types/agent";
 import type { CustomComponentManifest } from "@/types/component";
 import type {
+  ApiOperationSpec,
   ComponentManifest,
   ComponentNode,
   ComponentProp,
   ComponentPreset,
   DesignTokenAsset,
   PageDocument,
+  ScriptModuleRuntime,
 } from "@/types/page";
 import type { PageVersionItem } from "@/types/workspace";
 import {
@@ -110,7 +114,12 @@ const {
   repairPageBehaviors,
 } = pageEditor;
 
-const pageRuntime = usePageRuntime(page);
+const scriptModules = ref<ScriptModuleRuntime[]>([]);
+const apiOperations = ref<ApiOperationSpec[]>([]);
+const pageRuntime = usePageRuntime(page, {
+  scriptModules,
+  apiOperations,
+});
 const {
   logs,
   toast,
@@ -122,10 +131,12 @@ const {
 } = pageRuntime;
 
 const viewMode = ref<"edit" | "run" | "schema">("edit");
-const assetMode = ref<"components" | "presets" | "tokens">("components");
+const assetMode = ref<"components" | "tokens">("components");
+const expandedComponentId = ref<string | null>(null);
 const catalogQuery = ref("");
 const snapshotOpen = ref(false);
 const componentStudioOpen = ref(false);
+const integrationStudioOpen = ref(false);
 const contextMenu = ref<{ nodeId: string; x: number; y: number } | null>(null);
 const presetModal = ref<{
   preset?: ComponentPreset;
@@ -154,6 +165,7 @@ const categoryLabels: Record<string, string> = {
   form: "表单",
   media: "媒体",
   data: "数据",
+  custom: "自定义",
 };
 
 const componentGlyphs: Record<string, string> = {
@@ -212,6 +224,46 @@ const bindingCount = computed(
 );
 const schemaText = computed(() => JSON.stringify(page.value, null, 2));
 
+function presetMatchesQuery(
+  preset: ComponentPreset,
+  query: string,
+): boolean {
+  if (!query) {
+    return true;
+  }
+  return [
+    preset.title,
+    preset.description,
+    ...preset.tags,
+    ...preset.useCases,
+    componentById.get(preset.componentId)?.title ?? "",
+  ]
+    .join(" ")
+    .toLocaleLowerCase()
+    .includes(query);
+}
+
+function presetsForComponent(
+  componentId: string,
+  applyQuery = true,
+): ComponentPreset[] {
+  const query = catalogQuery.value.trim().toLocaleLowerCase();
+  const component = componentById.get(componentId);
+  const componentMatches =
+    !query ||
+    Boolean(
+      component &&
+        `${component.name} ${component.title} ${component.description}`
+          .toLocaleLowerCase()
+          .includes(query),
+    );
+  return allComponentPresets.value.filter(
+    (preset) =>
+      preset.componentId === componentId &&
+      (!applyQuery || componentMatches || presetMatchesQuery(preset, query)),
+  );
+}
+
 const filteredComponents = computed(() => {
   componentCatalogRevision.value;
   const query = catalogQuery.value.trim().toLocaleLowerCase();
@@ -219,40 +271,18 @@ const filteredComponents = computed(() => {
     return componentManifests;
   }
 
-  return componentManifests.filter((component) =>
-    `${component.name} ${component.title} ${component.description}`
-      .toLocaleLowerCase()
-      .includes(query),
-  );
-});
-
-const filteredPresets = computed(() => {
-  const query = catalogQuery.value.trim().toLocaleLowerCase();
-  const presets = allComponentPresets.value;
-  if (!query) {
-    return presets;
-  }
-
-  return presets.filter((preset) =>
-    [
-      preset.title,
-      preset.description,
-      ...preset.tags,
-      ...preset.useCases,
-      componentById.get(preset.componentId)?.title ?? "",
-    ]
-      .join(" ")
-      .toLocaleLowerCase()
-      .includes(query),
+  return componentManifests.filter(
+    (component) =>
+      `${component.name} ${component.title} ${component.description}`
+        .toLocaleLowerCase()
+        .includes(query) ||
+      presetsForComponent(component.id).length > 0,
   );
 });
 
 const assetCount = computed(() => {
   if (assetMode.value === "components") {
     return filteredComponents.value.length;
-  }
-  if (assetMode.value === "presets") {
-    return filteredPresets.value.length;
   }
   return designTokens.value.length;
 });
@@ -315,8 +345,16 @@ function iconFor(componentId: string): string {
   return componentName ? componentGlyphs[componentName] ?? "◇" : "◇";
 }
 
-function componentTitle(componentId: string): string {
-  return componentById.get(componentId)?.title ?? componentId;
+function toggleComponentPresets(componentId: string): void {
+  expandedComponentId.value =
+    expandedComponentId.value === componentId ? null : componentId;
+}
+
+function canCreatePresetForComponent(componentId: string): boolean {
+  return (
+    selectedNode.value.id !== page.value.root.id &&
+    selectedNode.value.componentId === componentId
+  );
 }
 
 function propertyValue(property: ComponentProp): unknown {
@@ -425,7 +463,7 @@ function openContextMenu(event: MouseEvent, nodeId: string): void {
   contextMenu.value = {
     nodeId,
     x: Math.min(event.clientX, window.innerWidth - 190),
-    y: Math.min(event.clientY, window.innerHeight - 250),
+    y: Math.min(event.clientY, window.innerHeight - 292),
   };
 }
 
@@ -504,13 +542,14 @@ async function downloadProject(): Promise<void> {
   }
 }
 
-function openCreatePreset(): void {
-  if (selectedNode.value.id === page.value.root.id) {
+function openCreatePresetForNode(nodeId: string): void {
+  const node = allNodes.value.find((item) => item.id === nodeId);
+  if (!node || node.id === page.value.root.id) {
     return;
   }
   presetModal.value = {
-    sourceNode: selectedNode.value,
-    component: selectedComponent.value,
+    sourceNode: node,
+    component: getComponentDefinition(node),
   };
 }
 
@@ -558,7 +597,9 @@ function deleteDesignToken(tokenId: string): void {
   const token = designTokens.value.find((item) => item.id === tokenId);
   if (
     token &&
-    window.confirm(`删除 Token“${token.label}”？已引用它的样式需要手动调整。`)
+    window.confirm(
+      `删除样式变量“${token.label}”？已引用它的样式需要手动调整。`,
+    )
   ) {
     removeDesignToken(tokenId);
     void syncTokenCatalog();
@@ -572,12 +613,29 @@ function savePreset(preset: ComponentPreset): void {
 }
 
 function deletePreset(preset: ComponentPreset): void {
+  if (isBuiltinPreset(preset.id)) {
+    window.alert("默认预设不可删除，但可以编辑。");
+    return;
+  }
   const confirmed = window.confirm(
     `删除预设“${preset.title}”？已放入页面的实例不会删除。`,
   );
-  if (confirmed) {
+  if (confirmed && removeComponentPreset(preset.id)) {
     detachPreset(preset.id);
-    removeComponentPreset(preset.id);
+    void syncPresetCatalog();
+  }
+}
+
+function resetPreset(preset: ComponentPreset): void {
+  if (!isBuiltinPresetModified(preset.id)) {
+    return;
+  }
+  if (
+    window.confirm(
+      `将“${preset.title}”恢复为系统默认属性和样式？`,
+    ) &&
+    resetBuiltinPreset(preset.id)
+  ) {
     void syncPresetCatalog();
   }
 }
@@ -616,15 +674,15 @@ function scheduleCloudSave(): void {
 async function bootstrapWorkspace(): Promise<void> {
   try {
     const workspace = await getWorkspace(page.value.id);
-    if (!hasStoredPresetAssets()) {
-      hydrateComponentPresetAssets(
-        workspace.customPresets,
-        workspace.hiddenPresetIds,
-      );
-    }
-    if (!hasStoredDesignTokens()) {
-      hydrateDesignTokens(workspace.designTokens);
-    }
+    scriptModules.value = workspace.scriptModules ?? [];
+    apiOperations.value = workspace.apiOperations ?? [];
+    // A successful workspace load makes the backend the source of truth.
+    // Browser storage remains the offline fallback only.
+    hydrateComponentPresetAssets(
+      workspace.customPresets,
+      workspace.hiddenPresetIds,
+    );
+    hydrateDesignTokens(workspace.designTokens);
     if (!hasStoredPage()) {
       applyExternalPage(
         workspace.page,
@@ -650,6 +708,16 @@ function handleComponentSaved(manifest: CustomComponentManifest): void {
 
 function handleComponentDeleted(componentId: string): void {
   removeCustomComponentManifest(componentId);
+}
+
+async function refreshIntegrationRuntime(): Promise<void> {
+  try {
+    const workspace = await getWorkspace(page.value.id);
+    scriptModules.value = workspace.scriptModules ?? [];
+    apiOperations.value = workspace.apiOperations ?? [];
+  } catch {
+    // The current run snapshot stays available until the next successful load.
+  }
 }
 
 function updateResizeHandle(): void {
@@ -988,10 +1056,8 @@ watch(page, scheduleCloudSave, { deep: true });
               <h2>
                 {{
                   assetMode === "components"
-                    ? "拖入组件"
-                    : assetMode === "presets"
-                      ? "复用预设"
-                      : "设计 Token"
+                    ? "组件与预设"
+                    : "样式变量"
                 }}
               </h2>
           </div>
@@ -1013,26 +1079,17 @@ watch(page, scheduleCloudSave, { deep: true });
             <button
               type="button"
               role="tab"
-              :aria-selected="assetMode === 'presets'"
-              :class="{ active: assetMode === 'presets' }"
-              @click="assetMode = 'presets'"
-            >
-              预设
-            </button>
-            <button
-              type="button"
-              role="tab"
               :aria-selected="assetMode === 'tokens'"
               :class="{ active: assetMode === 'tokens' }"
               @click="assetMode = 'tokens'"
             >
-              Token
+              样式变量
             </button>
           </div>
 
-        <label v-if="assetMode !== 'tokens'" class="search-field">
+        <label v-if="assetMode === 'components'" class="search-field">
             <span class="sr-only">
-              {{ assetMode === "components" ? "搜索组件" : "搜索预设" }}
+              搜索组件或预设
             </span>
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="11" cy="11" r="6"></circle>
@@ -1041,11 +1098,7 @@ watch(page, scheduleCloudSave, { deep: true });
           <input
             v-model="catalogQuery"
             type="search"
-            :placeholder="
-              assetMode === 'components'
-                ? '搜索名称或用途'
-                : '搜索名称、标签或场景'
-            "
+            placeholder="搜索组件、预设名称或用途"
           />
         </label>
 
@@ -1061,98 +1114,150 @@ watch(page, scheduleCloudSave, { deep: true });
                 <span>{{ group.components.length }}</span>
               </div>
 
-              <article
+              <section
                 v-for="component in group.components"
                 :key="component.id"
-                class="catalog-item"
-                :class="{
-                  'catalog-item--fixed': component.id === 'layout.page',
-                  'catalog-item--dragging':
-                    dragging?.type === 'catalog' &&
-                    dragging.componentId === component.id,
-                }"
-                :draggable="
-                  viewMode === 'edit' && component.id !== 'layout.page'
-                "
-                @dragstart="handleCatalogDragStart($event, component)"
-                @dragend="clearDrag"
+                class="catalog-component"
               >
-                <span class="asset-glyph" aria-hidden="true">
-                  {{ iconFor(component.id) }}
-                </span>
-                <span class="asset-copy">
-                  <strong>{{ component.title }}</strong>
-                  <span>{{ component.description }}</span>
-                </span>
-                <span class="asset-kind">
-                  {{
-                    component.id === "layout.page"
-                      ? "根节点"
-                      : component.acceptsChildren
-                        ? "容器"
-                        : "原子"
-                  }}
-                </span>
-              </article>
+                <article
+                  class="catalog-item"
+                  :class="{
+                    'catalog-item--fixed': component.id === 'layout.page',
+                    'catalog-item--expanded':
+                      expandedComponentId === component.id,
+                    'catalog-item--dragging':
+                      dragging?.type === 'catalog' &&
+                      dragging.componentId === component.id,
+                  }"
+                  :draggable="
+                    viewMode === 'edit' && component.id !== 'layout.page'
+                  "
+                  :aria-expanded="expandedComponentId === component.id"
+                  @click="toggleComponentPresets(component.id)"
+                  @dragstart="handleCatalogDragStart($event, component)"
+                  @dragend="clearDrag"
+                >
+                  <span class="asset-glyph" aria-hidden="true">
+                    {{ iconFor(component.id) }}
+                  </span>
+                  <span class="asset-copy">
+                    <strong>{{ component.title }}</strong>
+                    <span>{{ component.description }}</span>
+                  </span>
+                  <span class="asset-kind">
+                    {{
+                      presetsForComponent(component.id, false).length
+                    }}
+                    预设
+                  </span>
+                  <span class="catalog-item__chevron" aria-hidden="true">
+                    {{
+                      expandedComponentId === component.id ? "−" : "+"
+                    }}
+                  </span>
+                </article>
+
+                <div
+                  v-if="expandedComponentId === component.id"
+                  class="component-presets"
+                >
+                  <div class="component-presets__bar">
+                    <span>
+                      该组件的预设 · 拖入画布即可复用属性与样式
+                    </span>
+                    <button
+                      type="button"
+                      :disabled="
+                        !canCreatePresetForComponent(component.id)
+                      "
+                      :title="
+                        canCreatePresetForComponent(component.id)
+                          ? '使用当前选中实例的属性与样式创建预设'
+                          : '先在画布中选中这个组件的实例'
+                      "
+                      @click.stop="
+                        openCreatePresetForNode(selectedNode.id)
+                      "
+                    >
+                      从当前实例添加
+                    </button>
+                  </div>
+
+                  <article
+                    v-for="preset in presetsForComponent(component.id)"
+                    :key="preset.id"
+                    class="preset-card preset-card--nested"
+                    :class="{
+                      'catalog-item--dragging':
+                        dragging?.type === 'preset' &&
+                        dragging.presetId === preset.id,
+                    }"
+                    :draggable="viewMode === 'edit'"
+                    @dragstart="handlePresetDragStart($event, preset)"
+                    @dragend="clearDrag"
+                  >
+                    <div class="preset-card__heading">
+                      <span class="asset-glyph" aria-hidden="true">
+                        {{ iconFor(preset.componentId) }}
+                      </span>
+                      <div>
+                        <strong>{{ preset.title }}</strong>
+                        <span>
+                          {{
+                            isBuiltinPreset(preset.id)
+                              ? isBuiltinPresetModified(preset.id)
+                                ? "系统默认 · 已修改"
+                                : "系统默认"
+                              : "自定义预设"
+                          }}
+                        </span>
+                      </div>
+                    </div>
+                    <p>{{ preset.description }}</p>
+                    <div class="preset-tags">
+                      <span
+                        v-for="tag in preset.tags.slice(0, 3)"
+                        :key="tag"
+                      >
+                        {{ tag }}
+                      </span>
+                    </div>
+                    <div class="preset-card__actions">
+                      <button
+                        type="button"
+                        @click.stop="openEditPreset(preset)"
+                      >
+                        编辑
+                      </button>
+                      <button
+                        v-if="isBuiltinPresetModified(preset.id)"
+                        type="button"
+                        @click.stop="resetPreset(preset)"
+                      >
+                        恢复默认
+                      </button>
+                      <button
+                        v-if="!isBuiltinPreset(preset.id)"
+                        type="button"
+                        @click.stop="deletePreset(preset)"
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </article>
+
+                  <p
+                    v-if="presetsForComponent(component.id).length === 0"
+                    class="catalog-empty catalog-empty--nested"
+                  >
+                    没有匹配的预设，可在右侧画布选中实例后保存为预设。
+                  </p>
+                </div>
+              </section>
             </section>
 
             <p v-if="catalogGroups.length === 0" class="catalog-empty">
               没有匹配的组件。换一个名称，或清空搜索。
-            </p>
-          </template>
-
-          <template v-else-if="assetMode === 'presets'">
-            <div class="preset-toolbar">
-              <p>预设保存组件属性与样式，可直接拖入画布。</p>
-              <button
-                type="button"
-                :disabled="selectedNode.id === page.root.id"
-                @click="openCreatePreset"
-              >
-                从当前实例新建
-              </button>
-            </div>
-
-            <article
-              v-for="preset in filteredPresets"
-              :key="preset.id"
-              class="preset-card"
-              :class="{
-                'catalog-item--dragging':
-                  dragging?.type === 'preset' &&
-                  dragging.presetId === preset.id,
-              }"
-              :draggable="viewMode === 'edit'"
-              @dragstart="handlePresetDragStart($event, preset)"
-              @dragend="clearDrag"
-            >
-              <div class="preset-card__heading">
-                <span class="asset-glyph" aria-hidden="true">
-                  {{ iconFor(preset.componentId) }}
-                </span>
-                <div>
-                  <strong>{{ preset.title }}</strong>
-                  <span>{{ componentTitle(preset.componentId) }}</span>
-                </div>
-              </div>
-              <p>{{ preset.description }}</p>
-              <div class="preset-tags">
-                <span v-for="tag in preset.tags.slice(0, 3)" :key="tag">
-                  {{ tag }}
-                </span>
-              </div>
-              <div class="preset-card__actions">
-                <button type="button" @click.stop="openEditPreset(preset)">
-                  编辑
-                </button>
-                <button type="button" @click.stop="deletePreset(preset)">
-                  删除
-                </button>
-              </div>
-            </article>
-
-            <p v-if="filteredPresets.length === 0" class="catalog-empty">
-              没有匹配的预设。可以选择一个实例后从当前实例创建。
             </p>
           </template>
 
@@ -1170,9 +1275,7 @@ watch(page, scheduleCloudSave, { deep: true });
             {{
               assetMode === "components"
                 ? "拖到容器中部可嵌套；拖到边缘可调整顺序。"
-                : assetMode === "presets"
-                  ? "预设会带着属性和样式创建新实例。"
-                  : "Token 修改会同步影响引用它的样式实例。"
+                : "样式变量（Design Token）用于全局复用样式值，不是 AI Token 用量。"
             }}
           </p>
         </div>
@@ -1260,6 +1363,14 @@ watch(page, scheduleCloudSave, { deep: true });
               @click="componentStudioOpen = true"
             >
               组件工坊
+            </button>
+
+            <button
+              class="snapshot-toggle"
+              type="button"
+              @click="integrationStudioOpen = true"
+            >
+              代码与接口
             </button>
 
             <div v-if="snapshotOpen" class="snapshot-popover">
@@ -1543,6 +1654,12 @@ watch(page, scheduleCloudSave, { deep: true });
       @deleted="handleComponentDeleted"
     />
 
+    <IntegrationStudio
+      v-if="integrationStudioOpen"
+      @close="integrationStudioOpen = false"
+      @changed="refreshIntegrationRuntime"
+    />
+
     <NodeContextMenu
       v-if="contextMenu && contextNode"
       :x="contextMenu.x"
@@ -1551,8 +1668,10 @@ watch(page, scheduleCloudSave, { deep: true });
       :can-move-up="contextCanMoveUp"
       :can-move-down="contextCanMoveDown"
       :can-duplicate="contextNode.id !== page.root.id"
+      :can-create-preset="contextNode.id !== page.root.id"
       :can-delete="contextNode.id !== page.root.id"
       @edit="runCurrentContextAction(selectNode)"
+      @create-preset="runCurrentContextAction(openCreatePresetForNode)"
       @move-up="runCurrentContextAction((nodeId) => moveExistingSibling(nodeId, -1))"
       @move-down="runCurrentContextAction((nodeId) => moveExistingSibling(nodeId, 1))"
       @duplicate="runCurrentContextAction(duplicateExistingNode)"

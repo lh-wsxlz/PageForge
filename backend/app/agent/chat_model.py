@@ -31,9 +31,15 @@ from app.schemas.agent import (
     AgentTaskSpec,
 )
 from app.schemas.component import CodePatchRequest
+from app.schemas.integration import (
+    ApiOperationSaveRequest,
+    ScriptModuleSaveRequest,
+)
 from app.schemas.page import ComponentNode, PageDocument, ValidationIssue
 from app.schemas.patch import PagePatch, PatchDiff
 from app.services.live_assets import (
+    latest_api_operations,
+    latest_script_summaries,
     runtime_components,
     runtime_presets,
     runtime_tokens,
@@ -55,6 +61,7 @@ Rules:
 - Work only on the supplied structured Vue Page IR. Never output source code.
 - The prompt already contains the complete current page, all available component manifests, presets, design tokens, and style rules in preloadedAssets. Use them directly; do not search or fetch the same information with tools.
 - Prefer existing components and presets so the executor writes less code.
+- When a behavior needs a script or backend request, use only the exact module ID and version listed in preloadedAssets.scripts or preloadedAssets.apiOperations; never invent integration modules.
 - Every task must state a single verifiable objective and acceptance criteria based on page behavior or structure, not transient run hashes.
 - Use dependsOn when a task depends on another task. Leave it empty when the order is independent.
 - Use kind="read_only" or kind="verification" only when the user explicitly requests inspection with no page change; omit them from normal edit plans.
@@ -73,6 +80,7 @@ Rules:
 - Prefer existing components and presets. Never invent component IDs, versions, props, events, or style fields.
 - Preserve nodes unrelated to the task. Emit only the operations required by this task.
 - Put all tightly coupled node, state, binding, and event operations for this task into one PagePatch instead of spreading them across tasks.
+- For `runScript`, set `scriptId` and `scriptVersion`. For `request`, set `operationId` and `operationVersion`. Keep tokens transient in page state and reference them with an expression; never hardcode credentials.
 - The PagePatch baseRevision must equal the current working page revision supplied in the context.
 - New nodes use temporary IDs. Later operations in the same patch may reference those temporary IDs.
 - The orchestrator runs deterministic PagePatch and whole-page validation immediately after submission; do not spend a model round validating the patch separately.
@@ -106,6 +114,38 @@ Rules:
 - The component must be self-contained and use the manifest entryFile as its Vue entry.
 - When existingComponent is supplied, preserve its id, increment version, and set
   baseVersion to the supplied version.
+"""
+
+SCRIPT_SYSTEM_PROMPT = """You generate one controlled PageForge script module.
+
+Rules:
+- Return a ScriptModuleSaveRequest through submit_script_module only.
+- The module must be self-contained TypeScript and export exactly one async
+  function named run: `export async function run(input: Record<string, unknown>)
+  : Promise<unknown>`.
+- The script is a pure data calculation or validation unit. Return JSON-
+  serializable values only.
+- Never import modules, access network APIs, DOM, window, document, storage,
+  cookies, timers used for side effects, process, Node APIs, dynamic imports,
+  eval, new Function, or external resources.
+- Backend requests belong in API operations, not scripts.
+- The ID must use the `script.*` namespace. Keep a supplied existing ID and
+  baseVersion unchanged.
+"""
+
+API_OPERATION_SYSTEM_PROMPT = """You generate one controlled PageForge API operation.
+
+Rules:
+- Return an ApiOperationSaveRequest through submit_api_operation only.
+- Use only GET, POST, PUT, PATCH, or DELETE.
+- The path must be a relative absolute path such as /api/orders. Never include
+  a host, scheme, query string, fragment, or `..`.
+- Use authMode=cookie for browser session authentication. Use bearer only when
+  a runtime token expression will be provided by an action. Never place
+  Authorization, Cookie, API keys, or permanent secrets in headers.
+- Headers may contain public values such as Accept or X-Client-Version.
+- The ID must use the `api.*` namespace. Keep a supplied existing ID and
+  baseVersion unchanged.
 """
 
 
@@ -515,6 +555,76 @@ class ChatModelAdapter:
                 )
         raise AgentModelError("模型没有提交符合契约的组件 CodePatch。")
 
+    def generate_script(
+        self,
+        instruction: str,
+        existing: ScriptModuleSaveRequest | None = None,
+    ) -> ScriptModuleSaveRequest:
+        messages = [
+            {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "instruction": instruction,
+                        "existingScript": (
+                            existing.model_dump(
+                                mode="json",
+                                by_alias=True,
+                                exclude_none=True,
+                            )
+                            if existing
+                            else None
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ]
+        return self._generate_structured(
+            messages=messages,
+            tool_name="submit_script_module",
+            description="Submit a complete controlled TypeScript script module.",
+            output_type=ScriptModuleSaveRequest,
+            agent="executor",
+            stage="generate_script",
+        )
+
+    def generate_api_operation(
+        self,
+        instruction: str,
+        existing: ApiOperationSaveRequest | None = None,
+    ) -> ApiOperationSaveRequest:
+        messages = [
+            {"role": "system", "content": API_OPERATION_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "instruction": instruction,
+                        "existingOperation": (
+                            existing.model_dump(
+                                mode="json",
+                                by_alias=True,
+                                exclude_none=True,
+                            )
+                            if existing
+                            else None
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ]
+        return self._generate_structured(
+            messages=messages,
+            tool_name="submit_api_operation",
+            description="Submit a complete controlled API operation.",
+            output_type=ApiOperationSaveRequest,
+            agent="executor",
+            stage="generate_api_operation",
+        )
+
     def _context_data(
         self,
         context: AgentContext,
@@ -535,6 +645,73 @@ class ChatModelAdapter:
         self._ensure_size(data)
         return data
 
+    def _generate_structured(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tool_name: str,
+        description: str,
+        output_type: type[Any],
+        agent: str,
+        stage: str,
+    ) -> Any:
+        tools = [
+            _submission_tool(
+                tool_name,
+                description,
+                output_type.model_json_schema(by_alias=True),
+            )
+        ]
+        for round_index in range(2):
+            message = self._message_from_response(
+                self._complete_with_usage(
+                    {
+                        "model": self._model,
+                        "messages": messages,
+                        "tools": tools,
+                        "tool_choice": {
+                            "type": "function",
+                            "function": {"name": tool_name},
+                        },
+                        "temperature": 0,
+                    },
+                    agent=agent,
+                    stage=stage,
+                    round_index=round_index + 1,
+                )
+            )
+            calls = message.get("tool_calls") or []
+            if not calls:
+                messages.append(self._assistant_message(message))
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"必须调用 {tool_name} 提交结构化结果。",
+                    }
+                )
+                continue
+            name, arguments, call_id = self._parse_tool_call(calls[0])
+            if name != tool_name:
+                raise AgentModelError(f"模型调用了未知工具：{name}。")
+            try:
+                return output_type.model_validate(arguments)
+            except ValidationError as error:
+                messages.append(self._assistant_message(message))
+                messages.append(
+                    self._tool_message(
+                        call_id,
+                        name,
+                        {
+                            "ok": False,
+                            "details": error.errors(
+                                include_url=False,
+                                include_context=False,
+                            )[:8],
+                        },
+                    )
+                )
+        raise AgentModelError("模型没有提交符合契约的结构化结果。")
+
     @staticmethod
     def _preloaded_asset_catalog() -> dict[str, Any]:
         components = sorted(
@@ -550,6 +727,23 @@ class ChatModelAdapter:
             "presets": presets,
             "designTokens": runtime_tokens(),
             "styleRules": STYLE_CATALOG_RULES,
+            "scripts": [
+                {
+                    "id": item.id,
+                    "version": item.version,
+                    "title": item.title,
+                    "description": item.description,
+                }
+                for item in latest_script_summaries()
+            ],
+            "apiOperations": [
+                item.model_dump(
+                    mode="json",
+                    by_alias=True,
+                    exclude={"created_at"},
+                )
+                for item in latest_api_operations()
+            ],
         }
 
     def _ensure_size(self, data: dict[str, Any]) -> None:

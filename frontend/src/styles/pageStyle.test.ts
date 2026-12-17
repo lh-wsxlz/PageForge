@@ -30,6 +30,8 @@ describe("structured page styles", () => {
       layout: {
         justify: "between",
         align: "center",
+        display: "grid",
+        gridColumns: "repeat(2, minmax(0, 1fr))",
         flex: "1",
       },
       opacity: 0.92,
@@ -54,6 +56,8 @@ describe("structured page styles", () => {
       minWidth: "240px",
       justifyContent: "space-between",
       alignItems: "center",
+      display: "grid",
+      gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
       flex: "1",
       opacity: 0.92,
       animationName: "node-slide-in",

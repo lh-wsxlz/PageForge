@@ -204,7 +204,7 @@ async function removeComponent(
 ): Promise<void> {
   if (
     !window.confirm(
-      `删除自定义组件“${component.manifest.title}”的全部版本？`,
+      `从组件库归档“${component.manifest.title}”？已有页面和导出仍会保留其精确版本。`,
     )
   ) {
     return;

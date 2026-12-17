@@ -8,8 +8,8 @@ M0–M6 已经完成，并已加入 Planner、Executor、Reviewer 三个 Agent �
 
 - Vue 3 组件注册表与递归页面渲染器。
 - 组件定义、组件预设与页面实例分离，使用稳定 ID 和版本引用。
-- 可检索、创建、编辑、删除和拖入的组件预设，以及实例显示名称和稀疏属性覆盖。
-- 结构化样式 Schema，覆盖背景、边框、阴影、间距、排版、尺寸、透明度和动画预设。
+- 预设直接收在各组件下方，点击组件即可展开；可从当前实例或节点右键菜单创建，默认预设不可删除但可修改和恢复。
+- 结构化样式 Schema，覆盖布局方式、排列方向、主/交叉轴对齐、换行、网格列、内边距、背景、边框、阴影、排版、尺寸、透明度和动画。
 - 右侧常用样式检查器和画布尺寸拖拽。
 - Schema v1 本地页面自动迁移到 v2。
 - `PagePatch` v1、页面 Revision、确定性应用器和结构化 Diff。
@@ -22,17 +22,19 @@ M0–M6 已经完成，并已加入 Planner、Executor、Reviewer 三个 Agent �
 - 用户可在运行中取消、追加要求，手动编辑画布会在下一个安全点停止旧运行，避免覆盖编辑。
 - SQLAlchemy 数据模型与仓储，支持页面版本、回滚、组件版本、预设、Design Token、运行记录和记忆。
 - Redis 运行状态接口，支持运行查询、事件回放、实时检查点、控制消息、幂等、取消和中断恢复；未配置 Redis 时使用内存实现。
-- Design Token 管理面板，颜色与边框样式可通过 `var(--pf-...)` 引用全局变量。
+- 样式变量（Design Token）管理面板，颜色与边框样式可通过 `var(--pf-...)` 引用全局变量；它与模型计费的 Token 数量无关。
 - 自定义组件工坊：Agent 生成或手动编辑受控 `CodePatch`，经过安全扫描、Vue 类型检查和 Vite 构建后保存版本。
+- 版本化脚本模块与接口操作：模块版本不可修改，页面事件固定引用“ID + 精确版本”，旧页面不会跟随最新实现漂移。
+- 脚本在后端编译、浏览器隔离 iframe 中执行；接口由统一运行时处理路径参数、查询参数、超时、取消、Cookie/Bearer 认证和错误状态。
 - 隔离 iframe 预览，使用无同源权限和 CSP `connect-src 'none'` 阻止访问宿主数据与外部网络。
-- 确定性 Vue 3 工程导出，包含页面 Schema、运行时、组件、Token 和自定义组件源码，并通过真实 Vite 构建测试。
+- 确定性 Vue 3 工程导出，包含页面 Schema、运行时、组件、样式变量、精确版本的脚本、接口和自定义组件源码，并通过真实 Vite 构建测试。
 - 项目级任务总结、偏好、去重、检索、过期清理和任务摘要压缩。
 - 从组件库向画布拖入组件，支持嵌套、移动和排序。
 - 根据组件 Manifest 自动生成属性编辑控件。
 - 通过右键菜单复制、上移、下移或删除节点。
 - 撤销、重做、浏览器自动保存和页面快照。
 - 页面状态、组件属性绑定、条件渲染、循环数据和过渡预设。
-- `setState`、`request`、`navigate`、`showToast` 和 `openModal` 动作。
+- `setState`、`request`、`runScript`、`navigate`、`showToast`、`openModal` 和 `sequence` 动作。
 - 模拟请求、Toast、弹窗和实时执行日志。
 - FastAPI 组件查询、示例页面与页面语义校验接口。
 
@@ -82,6 +84,9 @@ Planner 和 Executor 默认直接使用已预装的真实资产与完整当前�
 - `POST /api/agent/runs/{runId}/apply`：检查页面 Revision 后，按顺序事务应用所有已通过的 Patch。
 - `POST /api/export`：下载可独立构建的 Vue 3 工程 ZIP。
 - `GET/POST/DELETE /api/custom-components...`：自定义组件版本、CodePatch 校验和删除。
+- `GET/POST/DELETE /api/script-modules...`：脚本模块、不可变版本与引用保护归档。
+- `GET/POST/DELETE /api/api-operations...`：接口操作、固定路径/认证模式和版本管理。
+- `POST /api/agent/script/generate`、`POST /api/agent/api-operation/generate`：生成待人工确认的版本化草稿。
 - `POST /api/agent/component/generate`：生成待确认的组件 CodePatch。
 - `GET/POST /api/memory`、`POST /api/memory/compress`：项目记忆管理。
 
@@ -149,13 +154,21 @@ DATABASE_URL=mysql+pymysql://pageforge:password@127.0.0.1:3306/pageforge?charset
 REDIS_URL=redis://127.0.0.1:6379/0
 ```
 
-未配置 `REDIS_URL` 时，运行状态、取消、幂等和事件流使用进程内实现；多进程部署应配置真实 Redis。数据库表在应用启动时由 SQLAlchemy 元数据创建。
+未配置 `REDIS_URL` 时，运行状态、取消、幂等和事件流使用进程内实现；多进程部署应配置真实 Redis。数据库表在应用启动时由 SQLAlchemy 元数据创建；已有数据库通过 `schema_migrations` 记录执行幂等结构迁移，因此新增字段不会要求删除现有数据。
 
 切换真实 MySQL/Redis 后可运行存储往返检查，脚本会临时写入并清理验证数据：
 
 ```powershell
 python backend\scripts\verify_storage.py
 ```
+
+### 数据一致性规则
+
+- 页面文档是布局、样式、绑定和事件动作的唯一事实源，脚本和接口定义不重复写入 `page.json`。
+- 页面保存与 Agent 确认应用使用 Revision 校验；画布被手动修改后，旧 Patch 会因 Revision 过期而被拒绝。
+- 脚本、接口和自定义组件都按精确版本被页面引用，新版本不会改变旧页面；删除只归档可恢复的版本记录。
+- 预设和样式变量在成功连接后端后以后端数据为准，本地存储只作为离线回退。
+- 数据库结构升级由启动时的幂等迁移完成，迁移版本写入 `schema_migrations`。
 
 ## 导出与组件工坊
 
@@ -169,6 +182,22 @@ python backend\scripts\verify_storage.py
 - 保存前在独立目录执行 `vue-tsc` 与 Vite 构建。
 - 通过无同源权限的隔离 iframe 预览编译结果。
 - 管理组件版本、更新与删除；保存后的组件会进入页面组件库和 Agent 检索目录。
+- 页面节点固定引用“组件 ID + 精确版本”。更新或删除组件只影响组件目录，不会让旧页面失效：删除采用版本归档，旧页面与历史版本仍可校验、回滚和导出，导出只收集当前页面实际引用的精确版本。
+
+### 脚本与接口的一致性约束
+
+工具栏“代码与接口”用于维护两类独立集成资源：
+
+- 脚本模块 `script.*`：导出 `run(input)`，只做确定性计算和数据转换。源码由后端 TypeScript 编译，编辑器与导出工程使用同一份编译结果；执行时放入无同源权限的沙箱 iframe。
+- 接口操作 `api.*`：保存方法、相对路径、超时、响应类型、固定公开请求头和认证方式。永久 Token 和密钥不能写入模块；Bearer Token 通过页面动作中的运行时表达式传入。
+
+版本号由服务端递增。更新模块只会创建新版本，不会改动旧版本；页面事件中的 `scriptId + scriptVersion` 或 `operationId + operationVersion` 决定实际运行和导出的实现。只要当前页面或任一历史页面版本仍然引用某个模块，删除操作就会被拒绝；无引用删除采用归档，版本记录永久保留，避免并发保存产生悬空引用并保证页面回滚与导出始终可解析。
+
+“Agent 生成草稿”只填充待确认内容，不会直接写数据库或覆盖模块。只有点击“校验并保存”后，服务端才会执行语法/领域校验、分配新版本并允许页面引用。
+
+接口域名由 `frontend/.env` 中的 `VITE_PAGE_API_BASE` 提供；未设置时使用当前站点同源地址。导出工程也包含同名 `.env.example` 配置。
+
+完整的一致性约束、Action 参数和并发规则见 `docs/INTEGRATION_MODULES.md`。
 
 ## 启动前端
 

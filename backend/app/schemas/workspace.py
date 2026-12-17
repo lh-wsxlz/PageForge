@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import Field
 
+from app.schemas.integration import ApiOperationView, ScriptModuleRuntimeView
 from app.schemas.page import ContractModel, PageDocument, StructuredStyle
 
 
@@ -53,6 +54,8 @@ class WorkspaceResponse(ContractModel):
     custom_presets: list[ComponentPresetAsset] = Field(default_factory=list)
     hidden_preset_ids: list[str] = Field(default_factory=list)
     design_tokens: list[DesignTokenAsset] = Field(default_factory=list)
+    script_modules: list[ScriptModuleRuntimeView] = Field(default_factory=list)
+    api_operations: list[ApiOperationView] = Field(default_factory=list)
 
 
 class PageSaveRequest(ContractModel):

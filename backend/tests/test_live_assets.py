@@ -13,7 +13,7 @@ from app.services.live_assets import (
 from app.workspace_repository import WorkspaceRepository
 
 
-def test_live_assets_merge_database_overrides_hidden_ids_and_tokens() -> None:
+def test_live_assets_keep_default_presets_and_merge_database_assets() -> None:
     repository = WorkspaceRepository(Database("sqlite:///:memory:"))
     repository.ensure_default_workspace(load_example_page())
     repository.sync_presets(
@@ -47,8 +47,8 @@ def test_live_assets_merge_database_overrides_hidden_ids_and_tokens() -> None:
     login = get_runtime_preset("preset.custom.login", repository)
     tokens = runtime_tokens(repository)
 
-    assert all(
-        item["id"] != "preset.action.secondary-button"
+    assert any(
+        item["id"] == "preset.action.secondary-button"
         for item in presets
     )
     assert login is not None and login["title"] == "登录卡片"

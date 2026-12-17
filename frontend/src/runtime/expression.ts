@@ -62,6 +62,26 @@ export function evaluateExpression(
   return readPath(scope[root], parts);
 }
 
+export function evaluateValue(
+  value: unknown,
+  scope: ExpressionScope,
+): unknown {
+  if (typeof value === "string") {
+    return evaluateExpression(value, scope);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => evaluateValue(item, scope));
+  }
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(
+        ([key, item]) => [key, evaluateValue(item, scope)],
+      ),
+    );
+  }
+  return value;
+}
+
 export function setValueAtPath(
   target: Record<string, unknown>,
   path: string,

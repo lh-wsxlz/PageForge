@@ -122,6 +122,7 @@ class LayoutStyle(ContractModel):
     shrink: int | None = Field(default=None, ge=0, le=100)
     basis: SafeCssValue | None = None
     wrap: Literal["nowrap", "wrap", "wrap-reverse"] | None = None
+    grid_columns: SafeCssValue | None = None
     position: Literal["static", "relative", "absolute", "sticky"] | None = None
     top: SafeCssValue | None = None
     right: SafeCssValue | None = None
@@ -200,6 +201,7 @@ class ComponentNode(ContractModel):
 class ActionType(StrEnum):
     SET_STATE = "setState"
     REQUEST = "request"
+    RUN_SCRIPT = "runScript"
     NAVIGATE = "navigate"
     SHOW_TOAST = "showToast"
     OPEN_MODAL = "openModal"

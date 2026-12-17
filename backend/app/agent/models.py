@@ -18,6 +18,10 @@ from app.schemas.component import (
     ComponentPropDefinition,
     CustomComponentManifest,
 )
+from app.schemas.integration import (
+    ApiOperationSaveRequest,
+    ScriptModuleSaveRequest,
+)
 from app.schemas.page import ComponentNode, PageDocument, ValidationIssue
 from app.schemas.patch import PagePatch, PatchDiff
 from app.services.component_registry import load_component_manifests
@@ -79,6 +83,18 @@ class AgentModel(Protocol):
         cancel_check: ControlCheck | None = None,
         interrupt_check: ControlCheck | None = None,
     ) -> AgentReviewDecision: ...
+
+    def generate_script(
+        self,
+        instruction: str,
+        existing: ScriptModuleSaveRequest | None = None,
+    ) -> ScriptModuleSaveRequest: ...
+
+    def generate_api_operation(
+        self,
+        instruction: str,
+        existing: ApiOperationSaveRequest | None = None,
+    ) -> ApiOperationSaveRequest: ...
 
 
 def _find_node(node: ComponentNode, node_id: str) -> ComponentNode | None:
@@ -698,4 +714,53 @@ withDefaults(
 """,
                 ),
             ],
+        )
+
+    def generate_script(
+        self,
+        instruction: str,
+        existing: ScriptModuleSaveRequest | None = None,
+    ) -> ScriptModuleSaveRequest:
+        if existing is not None:
+            return existing.model_copy(
+                update={"summary": f"更新脚本：{instruction[:180]}"}
+            )
+        source = """export async function run(
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  return {
+    ok: Boolean(input.username) && Boolean(input.password),
+    normalizedUsername: String(input.username ?? "").trim(),
+  };
+}
+"""
+        return ScriptModuleSaveRequest(
+            id="script.login-validation",
+            summary=f"生成脚本：{instruction[:180]}",
+            title="登录输入校验",
+            description="由离线演示模型生成的纯数据校验脚本。",
+            source=source,
+        )
+
+    def generate_api_operation(
+        self,
+        instruction: str,
+        existing: ApiOperationSaveRequest | None = None,
+    ) -> ApiOperationSaveRequest:
+        if existing is not None:
+            return existing.model_copy(
+                update={"summary": f"更新接口：{instruction[:180]}"}
+            )
+        is_login = any(
+            word in instruction.casefold()
+            for word in ("登录", "login", "认证")
+        )
+        return ApiOperationSaveRequest(
+            id="api.login" if is_login else "api.generated-request",
+            summary=f"生成接口：{instruction[:180]}",
+            title="登录接口" if is_login else "示例接口",
+            description="由离线演示模型生成的接口操作。",
+            method="POST" if is_login else "GET",
+            path="/api/auth/login" if is_login else "/api/example",
+            auth_mode="cookie" if is_login else "none",
         )

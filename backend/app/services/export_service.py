@@ -9,11 +9,16 @@ from typing import Any
 
 from app.schemas.page import PageDocument
 from app.schemas.component import CustomComponentManifest
+from app.schemas.integration import (
+    ApiOperationSpec,
+    ScriptModuleRuntimeView,
+)
 from app.schemas.workspace import DesignTokenAsset
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 FRONTEND_SOURCE = PROJECT_ROOT / "frontend" / "src"
+FRONTEND_PUBLIC = PROJECT_ROOT / "frontend" / "public"
 CONTRACTS_SOURCE = PROJECT_ROOT / "contracts"
 
 
@@ -25,8 +30,12 @@ class ProjectExportService:
         custom_components: list[
             tuple[CustomComponentManifest, list[dict[str, str]]]
         ] | None = None,
+        script_modules: list[ScriptModuleRuntimeView] | None = None,
+        api_operations: list[ApiOperationSpec] | None = None,
     ) -> dict[str, str]:
         custom_components = custom_components or []
+        script_modules = script_modules or []
+        api_operations = api_operations or []
         page_data = page.model_dump(
             mode="json",
             by_alias=True,
@@ -40,6 +49,22 @@ class ProjectExportService:
             )
             for token in tokens
         ]
+        script_data = [
+            item.model_dump(
+                mode="json",
+                by_alias=True,
+                exclude_none=True,
+            )
+            for item in script_modules
+        ]
+        api_data = [
+            item.model_dump(
+                mode="json",
+                by_alias=True,
+                exclude_none=True,
+            )
+            for item in api_operations
+        ]
         files = {
             "index.html": _INDEX_HTML,
             "package.json": _PACKAGE_JSON,
@@ -47,6 +72,9 @@ class ProjectExportService:
             "vite.config.ts": _VITE_CONFIG,
             "README.md": _EXPORT_README,
             "src/main.ts": _MAIN_TS,
+            "src/vite-env.d.ts": (
+                FRONTEND_SOURCE / "vite-env.d.ts"
+            ).read_text(encoding="utf-8"),
             "src/App.vue": self._app_vue(bool(custom_components)),
             "src/custom-components.ts": self._custom_component_registry(
                 custom_components
@@ -61,11 +89,23 @@ class ProjectExportService:
                 ensure_ascii=False,
                 indent=2,
             ),
+            "src/script-modules.json": json.dumps(
+                script_data,
+                ensure_ascii=False,
+                indent=2,
+            ),
+            "src/api-operations.json": json.dumps(
+                api_data,
+                ensure_ascii=False,
+                indent=2,
+            ),
         }
         source_map = {
             "types/page.ts": "src/types/page.ts",
             "types/component.ts": "src/types/component.ts",
             "runtime/expression.ts": "src/runtime/expression.ts",
+            "runtime/apiRuntime.ts": "src/runtime/apiRuntime.ts",
+            "runtime/scriptRuntime.ts": "src/runtime/scriptRuntime.ts",
             "runtime/usePageRuntime.ts": "src/runtime/usePageRuntime.ts",
             "styles/pageStyle.ts": "src/styles/pageStyle.ts",
             "registry/components.ts": "src/registry/components.ts",
@@ -79,6 +119,10 @@ class ProjectExportService:
                 encoding="utf-8"
             )
         files["src/styles.css"] += _EXPORT_CSS
+        files["public/script-sandbox.html"] = (
+            FRONTEND_PUBLIC / "script-sandbox.html"
+        ).read_text(encoding="utf-8")
+        files[".env.example"] = _EXPORT_ENV_EXAMPLE
         files["contracts/components.json"] = (
             CONTRACTS_SOURCE / "components.json"
         ).read_text(encoding="utf-8")
@@ -105,8 +149,16 @@ class ProjectExportService:
         custom_components: list[
             tuple[CustomComponentManifest, list[dict[str, str]]]
         ] | None = None,
+        script_modules: list[ScriptModuleRuntimeView] | None = None,
+        api_operations: list[ApiOperationSpec] | None = None,
     ) -> bytes:
-        files = self.build_files(page, tokens, custom_components)
+        files = self.build_files(
+            page,
+            tokens,
+            custom_components,
+            script_modules,
+            api_operations,
+        )
         buffer = io.BytesIO()
         with zipfile.ZipFile(
             buffer,
@@ -148,14 +200,27 @@ import { ref } from "vue";
 
 import PageRenderer from "@/components/PageRenderer.vue";
 import { usePageRuntime } from "@/runtime/usePageRuntime";
-import type { PageDocument } from "@/types/page";
+import type {
+  ApiOperationSpec,
+  PageDocument,
+  ScriptModuleRuntime,
+} from "@/types/page";
 
 __CUSTOM_IMPORT__
+import apiOperationsJson from "./api-operations.json";
 import pageJson from "./page.json";
+import scriptModulesJson from "./script-modules.json";
 import tokenJson from "./design-tokens.json";
 
 const page = ref<PageDocument>(pageJson as unknown as PageDocument);
-const runtime = usePageRuntime(page);
+const apiOperations =
+  apiOperationsJson as unknown as ApiOperationSpec[];
+const scriptModules =
+  scriptModulesJson as unknown as ScriptModuleRuntime[];
+const runtime = usePageRuntime(page, {
+  apiOperations,
+  scriptModules,
+});
 const { toast, modal, dispatchEvent, closeToast, closeModal } = runtime;
 
 function tokenVariable(tokenId: string): string {
@@ -237,12 +302,13 @@ __CUSTOM_BINDINGS__
         manifests: list[str] = []
         for index, (manifest, _) in enumerate(custom_components):
             entry = manifest.entry_file.removesuffix(".vue")
+            component_key = f"{manifest.id}@{manifest.version}"
             imports.append(
                 f'import Component{index} from '
                 f'"@/custom/{manifest.id}/{manifest.version}/{entry}.vue";'
             )
             components.append(
-                f'  "{manifest.id}": Component{index},'
+                f'  "{component_key}": Component{index},'
             )
             manifest_data = manifest.model_dump(
                 mode="json",
@@ -250,7 +316,7 @@ __CUSTOM_BINDINGS__
                 exclude_none=True,
             )
             manifests.append(
-                f'  "{manifest.id}": '
+                f'  "{component_key}": '
                 f'{json.dumps(manifest_data, ensure_ascii=False)} '
                 f"as unknown as ComponentManifest,"
             )
@@ -296,7 +362,7 @@ _INDEX_HTML = """<!doctype html>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; font-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: http:; font-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'"
     />
     <meta name="description" content="PageForge exported page" />
     <title>PageForge Export</title>
@@ -394,4 +460,14 @@ npm run build
 ```
 
 页面结构位于 `src/page.json`，设计 Token 位于 `src/design-tokens.json`。
+接口定义和脚本模块分别位于 `src/api-operations.json` 与
+`src/script-modules.json`，都按页面引用的精确版本导出。
+
+复制 `.env.example` 为 `.env`，并按部署环境设置 `VITE_PAGE_API_BASE`。
+永久密钥不能写入本工程；登录凭证应由后端 Cookie 或页面运行时的临时状态提供。
+"""
+
+
+_EXPORT_ENV_EXAMPLE = """# API operations are requested relative to this URL.
+VITE_PAGE_API_BASE=
 """

@@ -8,6 +8,10 @@ from pathlib import Path
 
 from app.schemas.page import PageDocument
 from app.schemas.component import CustomComponentManifest
+from app.schemas.integration import (
+    ApiOperationSpec,
+    ScriptModuleRuntimeView,
+)
 from app.schemas.workspace import DesignTokenAsset
 from app.services.component_registry import load_example_page
 from app.services.export_service import ProjectExportService
@@ -71,6 +75,23 @@ def test_exported_vue_project_builds_with_vite() -> None:
                 ],
             )
         ],
+        script_modules=[
+            ScriptModuleRuntimeView(
+                id="script.export-test",
+                version="1.0.0",
+                title="导出脚本",
+                compiled_source="exports.run = async (input) => input;",
+            )
+        ],
+        api_operations=[
+            ApiOperationSpec(
+                id="api.export-test",
+                version="1.0.0",
+                title="导出接口",
+                method="GET",
+                path="/api/export-test",
+            )
+        ],
     )
     frontend = Path(__file__).resolve().parents[2] / "frontend"
     fixture_name = f".export-build-{uuid.uuid4().hex[:8]}"
@@ -98,6 +119,7 @@ def test_exported_vue_project_builds_with_vite() -> None:
             f"Export build failed:\n{result.stdout}\n{result.stderr}"
         )
         assert (target / "dist" / "index.html").is_file()
+        assert (target / "dist" / "script-sandbox.html").is_file()
         assert (target / "src" / "custom-components.ts").is_file()
     finally:
         shutil.rmtree(target, ignore_errors=True)
