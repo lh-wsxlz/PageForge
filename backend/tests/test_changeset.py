@@ -19,11 +19,12 @@ from app.schemas.component import (
     ComponentFilePatch,
     ComponentPropDefinition,
 )
-from app.schemas.page import PageDocument
+from app.schemas.page import ActionSpec, PageDocument
 from app.schemas.patch import PagePatch
 from app.services.changeset import (
     build_overlay_catalog,
     compile_resource_drafts,
+    resolve_draft_references,
     validate_draft_usage,
 )
 from app.services.component_registry import EXAMPLE_PAGE_PATH
@@ -140,6 +141,79 @@ class ScriptUpdateChangeSetModel(ScriptChangeSetModel):
         return execution.model_copy(update={"resource_drafts": [draft]})
 
 
+class NestedActionsModel(FakeAgentModel):
+    def plan(self, context, cancel_check=None) -> AgentPlan:
+        return AgentPlan(
+            intent="nestedActions",
+            summary="为查询按钮添加顺序与条件动作。",
+            goal=context.instruction,
+            tasks=[
+                AgentTaskSpec(
+                    id="nested-actions",
+                    title="添加嵌套交互",
+                    objective="绑定顺序条件动作并保持页面可应用。",
+                    acceptance_criteria=["嵌套动作可以完成 ChangeSet 应用"],
+                )
+            ],
+        )
+
+    def execute_task(
+        self,
+        context,
+        plan,
+        task,
+        working_page,
+        feedback=None,
+        cancel_check=None,
+        interrupt_check=None,
+    ) -> AgentTaskExecution:
+        return AgentTaskExecution(
+            task_id=task.id,
+            summary="已添加顺序和条件动作。",
+            patch=PagePatch.model_validate(
+                {
+                    "patchVersion": 1,
+                    "baseRevision": page_revision(working_page),
+                    "summary": "添加嵌套动作",
+                    "operations": [
+                        {
+                            "op": "setEvent",
+                            "nodeId": "search_button",
+                            "event": "click",
+                            "actions": [
+                                {
+                                    "type": "sequence",
+                                    "params": {
+                                        "actions": [
+                                            {
+                                                "type": "condition",
+                                                "params": {
+                                                    "condition": {
+                                                        "left": "$state.query",
+                                                        "operator": "truthy",
+                                                    },
+                                                    "then": [
+                                                        {
+                                                            "type": "showToast",
+                                                            "params": {
+                                                                "message": "有查询词",
+                                                            },
+                                                        }
+                                                    ],
+                                                    "else": [],
+                                                },
+                                            }
+                                        ]
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+        )
+
+
 def test_overlay_catalog_allows_exact_draft_references() -> None:
     page = load_page()
     draft = ScriptResourceDraft(
@@ -184,6 +258,61 @@ def test_overlay_catalog_allows_exact_draft_references() -> None:
     assert applied.page is not None
     assert validate_draft_usage(applied.page, [draft]) == []
     assert validate_draft_usage(applied.page, []) == []
+
+
+def test_resolve_draft_references_handles_nested_sequence_condition_actions() -> None:
+    page = load_page()
+    page.behaviors.events["search_button.click"] = [
+        ActionSpec.model_validate({
+            "type": "sequence",
+            "params": {
+                "actions": [
+                    {
+                        "type": "condition",
+                        "params": {
+                            "condition": {
+                                "left": "$state.query",
+                                "operator": "truthy",
+                            },
+                            "then": [
+                                {
+                                    "type": "runScript",
+                                    "params": {
+                                        "scriptId": "script.nested",
+                                        "scriptVersion": "draft:nested",
+                                    },
+                                }
+                            ],
+                            "else": [
+                                {
+                                    "type": "setState",
+                                    "params": {
+                                        "mode": "set",
+                                        "path": "filteredOrders",
+                                        "value": "$state.orders",
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            },
+        })
+    ]
+
+    resolved, issues = resolve_draft_references(
+        page,
+        {"nested": "1.0.0"},
+    )
+
+    assert issues == []
+    assert resolved is not None
+    condition = (
+        resolved.behaviors.events["search_button.click"][0]
+        .params["actions"][0]
+    )
+    run_script = condition["params"]["then"][0]
+    assert run_script["params"]["scriptVersion"] == "1.0.0"
 
 
 def test_fake_model_can_demo_script_changeset_offline() -> None:
@@ -368,6 +497,46 @@ def test_apply_changeset_commits_page_and_script_together(
         for event in audit.json()
     )
     assert client.post(f"/api/agent/runs/{run_id}/apply").status_code == 409
+
+
+def test_apply_changeset_accepts_nested_sequence_condition_actions(
+    monkeypatch,
+) -> None:
+    repo: WorkspaceRepository = app_main.workspace_repository
+    page = load_page().model_copy(
+        update={"id": "page_nested_actions_apply"}
+    )
+    repo.save_page(page, label="嵌套动作应用测试")
+    monkeypatch.setattr(
+        app_main,
+        "agent_service",
+        AgentRunService(NestedActionsModel()),
+    )
+    client = TestClient(app_main.app)
+    generated = client.post(
+        "/api/agent/generate",
+        json={
+            "page": page.model_dump(
+                mode="json",
+                by_alias=True,
+                exclude_none=True,
+            ),
+            "instruction": "给查询按钮添加条件提示",
+        },
+    )
+    assert generated.status_code == 200
+    run_id = generated.json()["runId"]
+
+    applied = client.post(f"/api/agent/runs/{run_id}/apply")
+
+    assert applied.status_code == 200
+    assert applied.json()["applied"] is True
+    saved_page = repo.get_page("page_nested_actions_apply")
+    assert saved_page is not None
+    event = saved_page.behaviors.events["search_button.click"][0]
+    condition = event.params["actions"][0]
+    assert condition["type"] == "condition"
+    assert condition["params"]["then"][0]["type"] == "showToast"
 
 
 def test_changeset_version_conflict_rolls_back_page_write(

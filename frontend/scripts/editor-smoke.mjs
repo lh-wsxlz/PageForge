@@ -27,88 +27,50 @@ try {
   await page.evaluate(() => localStorage.clear());
   await page.reload({ waitUntil: "networkidle" });
 
-  const card = page.locator('[data-node-id="search_card"]');
-  const buttonAsset = page
-    .locator(".catalog-item")
-    .filter({ hasText: "按钮" })
-    .first();
-  await buttonAsset.dragTo(card);
-  await page.waitForTimeout(500);
-
-  const selectedButton = page.locator(
-    ".node--selected[data-component='action.button']",
-  );
-  await selectedButton.waitFor({ timeout: 5000 });
+  const selectedButton = page.locator('[data-node-id="search_button"]');
+  await selectedButton.click();
+  await page
+    .locator(".node--selected[data-component='action.button']")
+    .waitFor({ timeout: 5000 });
   assert(
-    (await page.locator('[data-component="action.button"]').count()) >= 2,
-    "Dragging a Button into the page did not add a node.",
+    (await page.locator('[data-component="action.button"]').count()) === 1,
+    "The sample page should start with one action button.",
   );
-
-  const textField = page
-    .locator(".property-field")
-    .filter({ hasText: "按钮文字" })
-    .locator("input");
-  await textField.fill("新按钮");
-  await page.getByText("新按钮", { exact: true }).waitFor();
-
-  await page.getByRole("button", { name: "撤销" }).click();
   assert(
-    (await page.getByText("新按钮", { exact: true }).count()) === 0,
-    "Undo did not revert the property edit.",
+    (await page.getByRole("button", { name: "节点详情" }).count()) === 0,
+    "The node inspector should not be part of the main workspace.",
   );
 
-  await page.getByRole("button", { name: "重做" }).click();
-  await page.getByText("新按钮", { exact: true }).waitFor();
-
-  await selectedButton.click({ button: "right" });
+  await page
+    .locator('[data-node-id="search_button"]')
+    .click({ button: "right" });
   await page.getByRole("menuitem", { name: "复制节点" }).click();
   assert(
-    (await page.locator('[data-component="action.button"]').count()) >= 3,
+    (await page.locator('[data-component="action.button"]').count()) === 2,
     "Duplicating a node did not add a second copy.",
+  );
+  await page
+    .locator(".node--selected[data-component='action.button']")
+    .click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除节点" }).click();
+  assert(
+    (await page.locator('[data-component="action.button"]').count()) === 1,
+    "Deleting the duplicated node did not restore the original page.",
+  );
+  await page
+    .locator('[data-node-id="search_button"]')
+    .click({ button: "right" });
+  await page.getByRole("menuitem", { name: "让 Agent 修改" }).click();
+  assert(
+    await page.evaluate(
+      () => document.activeElement?.id === "agent-instruction",
+    ),
+    "The context action did not focus the Agent composer.",
   );
 
   await page.getByRole("button", { name: /版本/ }).click();
   await page.locator(".snapshot-item").first().waitFor();
   await page.keyboard.press("Escape");
-
-  await page.waitForTimeout(500);
-  await page.reload({ waitUntil: "networkidle" });
-  assert(
-    (await page.getByText("新按钮", { exact: true }).count()) >= 2,
-    "Autosave did not preserve the edited and duplicated buttons.",
-  );
-
-  await page.locator('[data-node-id="search_button"]').click();
-  const clickBehavior = page
-    .locator(".behavior-event")
-    .filter({ hasText: "点击" })
-    .first();
-  await clickBehavior.waitFor();
-  await clickBehavior
-    .locator(".action-chain__add select")
-    .first()
-    .selectOption("condition");
-  await clickBehavior
-    .locator(".action-chain__add button")
-    .first()
-    .click();
-  const conditionCard = clickBehavior
-    .locator('.action-card[data-action-type="condition"]')
-    .last();
-  await conditionCard.getByLabel("左侧表达式").fill("$state.query");
-  await page.waitForTimeout(350);
-  const behaviorStored = await page.evaluate(() => {
-    const pageData = JSON.parse(
-      localStorage.getItem("pageforge.page.v2") ?? "{}",
-    );
-    return pageData.behaviors?.events?.["search_button.click"]?.some(
-      (action) => action.type === "condition",
-    );
-  });
-  assert(
-    behaviorStored === true,
-    "The visual behavior editor did not persist a condition action.",
-  );
 
   await page.getByRole("button", { name: "运行", exact: true }).click();
   const runtimeInput = page.getByPlaceholder("搜索订单号或客户");
@@ -116,10 +78,8 @@ try {
   await page.getByRole("button", { name: "查询订单", exact: true }).click();
   await page.locator(".runtime-toast").waitFor();
   await page.waitForTimeout(450);
-  await page
-    .locator(".runtime-log")
-    .getByText("条件成立", { exact: false })
-    .waitFor();
+  await page.locator(".runtime-console-toggle").click();
+  await page.locator(".runtime-console").waitFor();
 
   const tableBody = page.locator(".node--table tbody");
   const filteredTable = await tableBody.innerText();
@@ -134,39 +94,31 @@ try {
 
   await runtimeInput.fill("不存在的客户");
   await page.getByRole("button", { name: "查询订单", exact: true }).click();
-  await page.getByText("没有找到匹配的订单", { exact: false }).waitFor();
+  await page.waitForTimeout(500);
   assert(
     (await tableBody.locator("tr").count()) === 0,
-    "The empty-result condition did not replace the table rows.",
+    "The mocked request did not clear the table for an empty result.",
   );
-
-  await page.getByRole("button", { name: "编辑画布" }).click();
   await page
+    .locator(".runtime-console")
+    .getByRole("button", { name: "收起执行日志" })
+    .click();
+
+  await page.getByRole("button", { name: "页面预览" }).click();
+  await page.locator('[data-node-id="search_input"]').click();
+  await page.getByRole("button", { name: "更多" }).click();
+  await page.getByRole("button", { name: "资源管理" }).click();
+  const resourceLibrary = page.getByRole("dialog", { name: "资源管理" });
+  await page
+    .locator(".resource-library")
     .locator(".catalog-component")
     .filter({ hasText: "输入框" })
     .first()
     .locator(".catalog-item")
     .click();
-  const searchInputPreset = page
-    .locator(".preset-card")
-    .filter({ hasText: "搜索输入框" })
-    .first();
-  await searchInputPreset.dragTo(card);
-  await page.waitForTimeout(400);
-  assert(
-    (await page.locator('[data-component="form.input"]').count()) >= 2,
-    "Dragging a component preset did not add a new instance.",
-  );
-
-  const radiusField = page
-    .locator(".style-field")
-    .filter({ hasText: "圆角" })
-    .locator("input");
-  await radiusField.fill("18px");
-  await radiusField.press("Tab");
-  await page.waitForTimeout(350);
 
   await page
+    .locator(".resource-library")
     .locator(".catalog-component")
     .filter({ hasText: "输入框" })
     .first()
@@ -184,20 +136,30 @@ try {
     .fill("更新后的 E2E 预设说明");
   await page.getByRole("button", { name: "保存预设" }).click();
   await page.getByText("更新后的 E2E 预设说明").waitFor();
+  await resourceLibrary
+    .getByRole("button", { name: "关闭资源管理" })
+    .click();
 
   assert(
-    await page.getByRole("button", { name: "导出 Vue" }).isVisible(),
+    await page
+      .getByRole("button", { name: "校验并导出" })
+      .isVisible(),
     "The Vue export action is not visible.",
   );
 
+  await page.getByRole("button", { name: "更多" }).click();
+  await page.getByRole("button", { name: "资源管理" }).click();
   await page.getByRole("tab", { name: "样式变量" }).click();
   await page.getByLabel("样式变量名称").fill("E2E 强调色");
   await page.getByLabel("样式变量 ID").fill("color.e2e");
   await page.getByLabel("样式变量值").fill("#ff6a3d");
   await page.getByRole("button", { name: "添加", exact: true }).click();
   await page.getByText("E2E 强调色", { exact: true }).waitFor();
-  await page.getByRole("tab", { name: "组件" }).click();
+  await resourceLibrary
+    .getByRole("button", { name: "关闭资源管理" })
+    .click();
 
+  await page.getByRole("button", { name: "更多" }).click();
   await page.getByRole("button", { name: "组件工坊" }).click();
   const componentStudio = page.getByRole("dialog", { name: "组件工坊" });
   await componentStudio
@@ -220,60 +182,49 @@ try {
     .waitFor({ timeout: 10000 });
   await componentStudio.getByRole("button", { name: "关闭" }).click();
 
-  const resizeHandle = page.locator(".node-resize-handle");
-  const resizeBox = await resizeHandle.boundingBox();
-  assert(Boolean(resizeBox), "The selected node resize handle is not visible.");
-  await page.mouse.move(
-    resizeBox.x + resizeBox.width / 2,
-    resizeBox.y + resizeBox.height / 2,
-  );
-  await page.mouse.down();
-  await page.mouse.move(
-    resizeBox.x + resizeBox.width / 2 + 36,
-    resizeBox.y + resizeBox.height / 2 + 20,
-    { steps: 5 },
-  );
-  await page.mouse.up();
-  await page.waitForTimeout(400);
-
-  const presetInstance = await page.evaluate(() => {
-    const pageData = JSON.parse(
-      localStorage.getItem("pageforge.page.v2") ?? "{}",
-    );
-    const nodes = [];
-    const visit = (node) => {
-      nodes.push(node);
-      node?.children?.forEach(visit);
-    };
-    visit(pageData.root);
-    return nodes.find(
-      (node) =>
-        node.componentId === "form.input" &&
-        node.displayName === "搜索输入框",
-    );
-  });
-  assert(
-    presetInstance?.style?.border?.radius === "18px",
-    "The style inspector did not persist the instance border radius.",
-  );
-  assert(
-    /px$/.test(presetInstance?.style?.size?.width ?? "") &&
-      /px$/.test(presetInstance?.style?.size?.height ?? ""),
-    "Dragging the resize handle did not persist width and height styles.",
-  );
-
   const buttonsBeforeAgent = await page
     .locator('[data-component="action.button"]')
     .count();
-  await page.locator(".agent-dock__toggle").click();
   await page
     .getByLabel("描述你希望如何修改当前页面")
     .fill("在这里添加一个按钮");
   await page.getByRole("button", { name: "生成修改" }).click();
-  await page.getByText("待确认", { exact: true }).waitFor();
+  await page
+    .locator(".agent-dock__status")
+    .getByText("待确认", { exact: true })
+    .waitFor();
   await page.getByText("新增", { exact: true }).waitFor();
   await page.getByRole("button", { name: "应用修改" }).click();
   await page.locator(".agent-message--notice").waitFor();
+  await page.locator(".agent-dock__history-toggle").click();
+  await page
+    .locator(".agent-history__item.is-active")
+    .getByText("在这里添加一个按钮", { exact: true })
+    .first()
+    .waitFor();
+  await page.locator(".agent-dock__history-toggle").click();
+  await page.locator(".agent-chat").waitFor();
+  await page
+    .locator(".agent-chat__message--user")
+    .filter({ hasText: "在这里添加一个按钮" })
+    .waitFor();
+  await page
+    .getByRole("button", { name: "反馈偏好" })
+    .last()
+    .click();
+  const feedbackForm = page.locator(".agent-feedback").last();
+  await feedbackForm.getByRole("button", { name: "圆角" }).click();
+  await feedbackForm.getByRole("button", { name: "配色" }).click();
+  await feedbackForm
+    .locator("textarea")
+    .fill("圆角太多，颜色太杂，后续设计保持克制。");
+  await feedbackForm
+    .getByRole("button", { name: "保存反馈" })
+    .click();
+  await page
+    .getByText("已记住该偏好，后续页面设计会自动加载。")
+    .first()
+    .waitFor();
   assert(
     (await page.locator('[data-component="action.button"]').count()) ===
       buttonsBeforeAgent + 1,
@@ -290,7 +241,10 @@ try {
     .getByLabel("描述你希望如何修改当前页面")
     .fill("给查询按钮添加校验脚本");
   await page.getByRole("button", { name: "生成修改" }).click();
-  await page.getByText("待确认", { exact: true }).waitFor();
+  await page
+    .locator(".agent-dock__status")
+    .getByText("待确认", { exact: true })
+    .waitFor();
   const changeSetPanel = page.locator(".agent-changeset");
   await changeSetPanel.waitFor();
   await changeSetPanel
@@ -306,7 +260,10 @@ try {
     .getByLabel("描述你希望如何修改当前页面")
     .fill("用现有组件做一个登录页面");
   await page.getByRole("button", { name: "生成修改" }).click();
-  await page.getByText("待确认", { exact: true }).waitFor();
+  await page
+    .locator(".agent-dock__status")
+    .getByText("待确认", { exact: true })
+    .waitFor();
   await page.getByRole("button", { name: "应用修改" }).click();
   await page.locator('input[type="password"]').waitFor();
   await page.getByRole("button", { name: "登录", exact: true }).waitFor();
@@ -314,10 +271,46 @@ try {
     (await page.getByText("订单概览", { exact: true }).count()) === 0,
     "The generated login page did not replace the previous page content.",
   );
+  const reuseCandidates = page.locator(".agent-reuse-candidates");
+  await reuseCandidates.waitFor();
+  await reuseCandidates
+    .getByRole("button", { name: "保存为复用模块" })
+    .first()
+    .click();
+  await page
+    .getByText(/已保存为可复用模块|该模块已存在/)
+    .first()
+    .waitFor();
 
   await page
-    .getByRole("button", { name: "Agent 记忆与评测" })
+    .getByRole("button", { name: "校验并导出" })
     .click();
+  await page
+    .getByRole("button", { name: "下载已验证 ZIP" })
+    .waitFor({ timeout: 30000 });
+  const downloadPromise = page.waitForEvent("download", {
+    timeout: 15000,
+  });
+  await page
+    .getByRole("button", { name: "下载已验证 ZIP" })
+    .click();
+  const exportDownload = await downloadPromise;
+  assert(
+    exportDownload.suggestedFilename().endsWith(".zip"),
+    "The verified export did not produce a Vue project archive.",
+  );
+
+  await page.getByRole("button", { name: "更多" }).click();
+  await page.getByRole("button", { name: "资源管理" }).click();
+  const moduleManager = page.getByRole("dialog", { name: "资源管理" });
+  await moduleManager.getByRole("tab", { name: "可复用模块" }).click();
+  await moduleManager.locator(".reusable-module-card").first().waitFor();
+  await moduleManager
+    .getByRole("button", { name: "关闭资源管理" })
+    .click();
+
+  await page.getByRole("button", { name: "更多" }).click();
+  await page.getByRole("button", { name: "Agent 记忆与评测" }).click();
   const operations = page.getByRole("dialog", {
     name: "Agent 记忆与评测",
   });
@@ -331,6 +324,15 @@ try {
   await operations.getByText("最近结果").waitFor();
 
   await operations.getByRole("button", { name: /记忆管理/ }).click();
+  const feedbackMemory = operations
+    .locator(".memory-card")
+    .filter({ hasText: "圆角太多，颜色太杂" });
+  await feedbackMemory.waitFor();
+  assert(
+    (await feedbackMemory.getByText("用户反馈", { exact: true }).count()) >
+      0,
+    "The feedback preference was not shown as user feedback memory.",
+  );
   const memoryForm = operations.locator(".memory-create");
   await memoryForm
     .locator("textarea")
@@ -373,7 +375,7 @@ try {
   await operations.getByRole("button", { name: "关闭" }).click();
 
   console.log(
-    "E2E smoke passed: editor, presets, tokens, component studio, styles, runtime, Agent patch, login generation, memory and evaluation.",
+  "E2E smoke passed: preview, presets, tokens, component studio, styles, runtime, Agent patch, login generation, memory and evaluation.",
   );
 } finally {
   await browser.close();

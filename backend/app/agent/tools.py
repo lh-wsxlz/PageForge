@@ -9,9 +9,12 @@ from app.schemas.page import ComponentNode, StructuredStyle
 from app.schemas.patch import PagePatch
 from app.services.live_assets import (
     get_runtime_preset,
+    get_runtime_module,
     runtime_components,
+    runtime_component_source,
     runtime_tokens,
     search_runtime_components,
+    search_runtime_modules,
     search_runtime_presets,
 )
 from app.services.page_patch import PagePatchApplier
@@ -47,7 +50,7 @@ def asset_tool_definitions() -> list[dict[str, Any]]:
     return [
         tool_definition(
             "search_components",
-            "Optional fallback search for registered components. Use the preloaded asset catalog first.",
+            "Search the compact registered-component index when the preloaded names are not enough.",
             {
                 "type": "object",
                 "properties": {
@@ -59,7 +62,7 @@ def asset_tool_definitions() -> list[dict[str, Any]]:
         ),
         tool_definition(
             "get_component_manifest",
-            "Optional fallback for one component manifest. Use the preloaded asset catalog first.",
+            "Read the exact props, events, and contract of one component before emitting nodes that use it.",
             {
                 "type": "object",
                 "properties": {
@@ -71,7 +74,7 @@ def asset_tool_definitions() -> list[dict[str, Any]]:
         ),
         tool_definition(
             "search_component_presets",
-            "Optional fallback search for reusable presets. Use the preloaded asset catalog first.",
+            "Search reusable component presets by purpose or component.",
             {
                 "type": "object",
                 "properties": {
@@ -84,7 +87,7 @@ def asset_tool_definitions() -> list[dict[str, Any]]:
         ),
         tool_definition(
             "get_component_preset",
-            "Optional fallback for one preset. Use the preloaded asset catalog first.",
+            "Read the complete default props and structured style of one preset.",
             {
                 "type": "object",
                 "properties": {
@@ -109,6 +112,44 @@ def asset_tool_definitions() -> list[dict[str, Any]]:
             {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": False,
+            },
+        ),
+        tool_definition(
+            "get_custom_component_source",
+            "Read the exact files and current Vue source of one custom component version before modifying it.",
+            {
+                "type": "object",
+                "properties": {
+                    "componentId": {"type": "string"},
+                    "version": {"type": "string"},
+                },
+                "required": ["componentId", "version"],
+                "additionalProperties": False,
+            },
+        ),
+        tool_definition(
+            "search_reusable_modules",
+            "Search automatically captured reusable page modules by task intent, title, or tags.",
+            {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "maxLength": 200},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        ),
+        tool_definition(
+            "get_reusable_module",
+            "Read one reusable module definition. Use only when planning or emitting insertModule for this exact module version.",
+            {
+                "type": "object",
+                "properties": {
+                    "moduleId": {"type": "string"},
+                    "version": {"type": "string"},
+                },
+                "required": ["moduleId", "version"],
                 "additionalProperties": False,
             },
         ),
@@ -196,6 +237,8 @@ PLANNER_TOOL_NAMES = frozenset(
         "get_style_catalog",
         "list_custom_components",
         "get_design_tokens",
+        "search_reusable_modules",
+        "get_reusable_module",
     }
 )
 
@@ -208,6 +251,7 @@ EXECUTOR_TOOL_NAMES = frozenset(
             "get_page_behaviors",
             "get_page_source_view",
             "get_current_diff",
+            "get_custom_component_source",
         },
     }
 )
@@ -276,6 +320,43 @@ def run_agent_tool(
                 }
             )
 
+        if name == "search_reusable_modules":
+            query = str(arguments.get("query", ""))
+            return {
+                "ok": True,
+                "items": [
+                    item.model_dump(
+                        mode="json",
+                        by_alias=True,
+                        exclude_none=True,
+                    )
+                    for item in search_runtime_modules(query)
+                ],
+            }
+
+        if name == "get_reusable_module":
+            module_id = str(arguments.get("moduleId", ""))
+            version = str(arguments.get("version", ""))
+            module = get_runtime_module(module_id, version)
+            return (
+                {
+                    "ok": True,
+                    "item": module.model_dump(
+                        mode="json",
+                        by_alias=True,
+                        exclude_none=True,
+                    ),
+                }
+                if module
+                else {
+                    "ok": False,
+                    "error": (
+                        "Unknown or disabled reusable module: "
+                        f"{module_id}@{version}"
+                    ),
+                }
+            )
+
         if name == "get_style_catalog":
             return {
                 "ok": True,
@@ -300,6 +381,22 @@ def run_agent_tool(
                     if str(component["id"]).startswith("custom.")
                 ],
             }
+
+        if name == "get_custom_component_source":
+            component_id = str(arguments.get("componentId", ""))
+            version = str(arguments.get("version", ""))
+            source = runtime_component_source(component_id, version)
+            return (
+                {"ok": True, "item": source}
+                if source
+                else {
+                    "ok": False,
+                    "error": (
+                        "Unknown custom component version: "
+                        f"{component_id}@{version}"
+                    ),
+                }
+            )
 
         if name == "get_design_tokens":
             return {"ok": True, "items": runtime_tokens()}

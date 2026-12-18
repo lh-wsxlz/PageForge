@@ -13,10 +13,12 @@ from app.schemas.changeset import (
     AgentResourceSummary,
     ChangeSetResourceDraft,
 )
+from app.schemas.module import AgentAssetSummary, ReusableModuleCandidate
 
 
 class AgentRunStatus(StrEnum):
     AWAITING_CONFIRMATION = "awaiting_confirmation"
+    NEEDS_CLARIFICATION = "needs_clarification"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
@@ -25,6 +27,8 @@ class AgentRequest(ContractModel):
     page: PageDocument
     instruction: str = Field(min_length=1, max_length=2000)
     selected_node_id: str | None = None
+    conversation_id: str | None = Field(default=None, max_length=80)
+    allow_clarification: bool = True
 
 
 class AgentPageNodeSummary(ContractModel):
@@ -33,13 +37,6 @@ class AgentPageNodeSummary(ContractModel):
     display_name: str | None = None
     parent_id: str | None = None
     child_count: int
-
-
-class AgentAssetSummary(ContractModel):
-    id: str
-    kind: str
-    title: str
-    description: str
 
 
 class AgentMemorySummary(ContractModel):
@@ -85,6 +82,7 @@ class AgentContext(ContractModel):
     selected_node_id: str | None = None
     base_revision: str
     page_tree: list[AgentPageNodeSummary]
+    allow_clarification: bool = True
     original_page: PageDocument | None = None
     assets: list[AgentAssetSummary] = Field(default_factory=list)
     previous_issues: list[ValidationIssue] = Field(default_factory=list)
@@ -105,7 +103,25 @@ class AgentTaskSpec(ContractModel):
     max_attempts: int = Field(default=3, ge=1, le=4)
     artifact_kinds: list[
         Literal["page", "component", "script", "api"]
-    ] = Field(default_factory=lambda: ["page"], max_length=4)
+    ] = Field(
+        default_factory=lambda: ["page"],
+        max_length=4,
+        description=(
+            "Resources this task must create or update. Include 'page' "
+            "always. Include 'component' whenever the task requires "
+            "changing an existing custom component's source, rendering, "
+            "styles, or behavior. Page-only is sufficient when changing "
+            "only the component instance's placement or page layout. Omit "
+            "component/script/api when an already published exact version "
+            "is reused unchanged."
+        ),
+    )
+
+
+class AgentClarificationRequest(ContractModel):
+    question: str = Field(min_length=1, max_length=500)
+    assumptions: list[str] = Field(default_factory=list, max_length=5)
+    allow_default_plan: bool = True
 
 
 class AgentPlan(ContractModel):
@@ -117,6 +133,7 @@ class AgentPlan(ContractModel):
     assumptions: list[str] = Field(default_factory=list)
     tasks: list[AgentTaskSpec] = Field(default_factory=list)
     final_acceptance_criteria: list[str] = Field(default_factory=list)
+    clarification: AgentClarificationRequest | None = None
 
 
 class AgentTaskExecution(ContractModel):
@@ -168,10 +185,20 @@ class AgentTraceStep(ContractModel):
     task_id: str | None = None
 
 
+class AgentChangeRisk(ContractModel):
+    level: Literal["low", "high"] = "low"
+    requires_confirmation: bool = False
+    reasons: list[str] = Field(default_factory=list)
+    existing_node_count: int = Field(default=0, ge=0)
+    removed_node_count: int = Field(default=0, ge=0)
+    added_node_count: int = Field(default=0, ge=0)
+
+
 class AgentRunResult(ContractModel):
     status: AgentRunStatus
     base_revision: str
     run_id: str | None = None
+    conversation_id: str | None = None
     plan: AgentPlan | None = None
     patch: PagePatch | None = None
     patches: list[PagePatch] = Field(default_factory=list)
@@ -189,10 +216,46 @@ class AgentRunResult(ContractModel):
     reviews: list[AgentTaskReview] = Field(default_factory=list)
     trace: list[AgentTraceStep] = Field(default_factory=list)
     assets: list[AgentAssetSummary] = Field(default_factory=list)
+    used_assets: list[AgentAssetSummary] = Field(default_factory=list)
+    reuse_candidates: list[ReusableModuleCandidate] = Field(
+        default_factory=list
+    )
     id_mappings: dict[str, str] = Field(default_factory=dict)
     error: str | None = None
     error_code: str | None = None
+    can_resume: bool = False
+    change_risk: AgentChangeRisk = Field(
+        default_factory=AgentChangeRisk
+    )
     duration_ms: int | None = Field(default=None, ge=0)
+
+
+class AgentRunApplyRequest(ContractModel):
+    confirm_high_risk: bool = False
+
+
+class AgentFeedbackRequest(ContractModel):
+    run_id: str = Field(min_length=1, max_length=80)
+    tags: list[
+        Literal[
+            "roundness",
+            "color",
+            "layout",
+            "typography",
+            "interaction",
+            "code",
+            "other",
+        ]
+    ] = Field(default_factory=list, max_length=6)
+    comment: str = Field(default="", max_length=1000)
+    remember: bool = True
+    preference: str | None = Field(default=None, max_length=1000)
+
+
+class AgentFeedbackResult(ContractModel):
+    saved: bool
+    memory: AgentMemorySummary | None = None
+    message: str
 
 
 class AgentRunCheckpoint(ContractModel):
@@ -200,22 +263,50 @@ class AgentRunCheckpoint(ContractModel):
     version: int = Field(ge=0)
     status: str
     base_revision: str
+    request: AgentRequest | None = None
+    original_page: PageDocument | None = None
+    context: AgentContext | None = None
     plan: AgentPlan | None = None
     working_page: PageDocument | None = None
+    current_task_id: str | None = None
+    current_feedback: list[str] = Field(default_factory=list)
+    task_feedback: list[str] = Field(default_factory=list)
+    current_execution: AgentTaskExecution | None = None
+    candidate_page: PageDocument | None = None
+    gate_diff: PatchDiff | None = None
+    current_id_mappings: dict[str, str] = Field(default_factory=dict)
+    current_review: AgentReviewDecision | None = None
     task_progress: list[AgentTaskProgress] = Field(default_factory=list)
     accepted_patches: list[PagePatch] = Field(default_factory=list)
     accepted_resources: list[ChangeSetResourceDraft] = Field(
         default_factory=list
     )
     reviews: list[AgentTaskReview] = Field(default_factory=list)
+    id_mappings: dict[str, str] = Field(default_factory=dict)
+    final_diff: PatchDiff | None = None
     replan_count: int = 0
     repair_attempts: int = 0
     total_tool_rounds: int = 0
+    next_action: str = ""
+    resume_node: Literal[
+        "build_context",
+        "retrieve_assets",
+        "plan_tasks",
+        "validate_execution_plan",
+        "select_task",
+        "execute_task",
+        "deterministic_gate",
+        "review_task",
+        "apply_review_decision",
+        "replan_tasks",
+        "final_validation",
+    ] | None = None
     token_usage: AgentTokenUsage = Field(default_factory=AgentTokenUsage)
     model_calls: list[AgentModelCall] = Field(default_factory=list)
     trace: list[AgentTraceStep] = Field(default_factory=list)
     error: str | None = None
     error_code: str | None = None
+    change_risk: AgentChangeRisk | None = None
 
 
 class AgentRunRecord(ContractModel):
@@ -227,6 +318,44 @@ class AgentRunRecord(ContractModel):
     error: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class AgentConversationCreateRequest(ContractModel):
+    page_id: str | None = Field(default=None, max_length=80)
+    title: str = Field(default="新对话", min_length=1, max_length=160)
+
+
+class AgentConversationRenameRequest(ContractModel):
+    title: str = Field(min_length=1, max_length=160)
+
+
+class AgentConversationMessage(ContractModel):
+    id: int
+    conversation_id: str
+    role: Literal["user", "assistant"]
+    content: str
+    status: str | None = None
+    run_id: str | None = None
+    created_at: datetime
+
+
+class AgentConversationSummary(ContractModel):
+    id: str
+    page_id: str | None = None
+    title: str
+    last_message: str = ""
+    message_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class AgentConversationDetail(ContractModel):
+    id: str
+    page_id: str | None = None
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    messages: list[AgentConversationMessage] = Field(default_factory=list)
 
 
 class AgentRunEvent(ContractModel):

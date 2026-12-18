@@ -13,6 +13,7 @@ from app.schemas.integration import (
     ScriptModuleRuntimeView,
     ScriptModuleSummary,
 )
+from app.schemas.module import ReusableModuleAsset, ReusableModuleSummary
 from app.workspace_repository import WorkspaceRepository
 
 
@@ -24,6 +25,7 @@ class RuntimeAssetCatalog:
     components: dict[str, dict[str, Any]]
     component_versions: dict[tuple[str, str], dict[str, Any]]
     presets: dict[str, dict[str, Any]]
+    modules: dict[tuple[str, str], dict[str, Any]]
     script_versions: set[tuple[str, str]]
     api_versions: set[tuple[str, str]]
 
@@ -86,6 +88,45 @@ def runtime_component_versions(
             manifest = dict(item.manifest)
             versions[(item.component_id, item.version)] = manifest
     return versions
+
+
+def runtime_component_source(
+    component_id: str,
+    version: str | None = None,
+    repository: WorkspaceRepository | None = None,
+) -> dict[str, Any] | None:
+    repo = repository or _repository
+    if repo is None or not component_id.startswith("custom."):
+        return None
+    resolved_version = version
+    if not resolved_version:
+        latest = next(
+            (
+                item
+                for item in repo.latest_components()
+                if item.component_id == component_id
+            ),
+            None,
+        )
+        if latest is None:
+            return None
+        resolved_version = latest.version
+    item = repo.get_component_version(
+        component_id,
+        resolved_version,
+        include_archived=True,
+    )
+    if item is None:
+        return None
+    files = repo.component_files(component_id, resolved_version)
+    return {
+        "id": component_id,
+        "version": resolved_version,
+        "entryFile": item.manifest.get("entryFile", "index.vue"),
+        "manifest": item.manifest,
+        "files": files,
+        "sourceChars": sum(len(file["content"]) for file in files),
+    }
 
 
 def search_runtime_components(
@@ -189,6 +230,76 @@ def get_runtime_preset(
     )
 
 
+def runtime_modules(
+    repository: WorkspaceRepository | None = None,
+    *,
+    include_disabled: bool = False,
+) -> list[ReusableModuleAsset]:
+    repo = repository or _repository
+    if repo is None:
+        return []
+    return repo.list_reusable_modules(include_disabled=include_disabled)
+
+
+def runtime_module_summaries(
+    repository: WorkspaceRepository | None = None,
+    *,
+    include_disabled: bool = False,
+) -> list[ReusableModuleSummary]:
+    repo = repository or _repository
+    if repo is None:
+        return []
+    return repo.list_reusable_module_summaries(
+        include_disabled=include_disabled
+    )
+
+
+def search_runtime_modules(
+    query: str = "",
+    repository: WorkspaceRepository | None = None,
+) -> list[ReusableModuleSummary]:
+    modules = runtime_module_summaries(repository)
+    normalized = query.strip().casefold()
+    if not normalized:
+        return modules
+    terms = normalized.split()
+    return [
+        module
+        for module in modules
+        if normalized in module.title.casefold()
+        or all(
+            term
+            in " ".join(
+                [
+                    module.id,
+                    module.title,
+                    module.description,
+                    module.category,
+                    *module.tags,
+                ]
+            ).casefold()
+            for term in terms
+        )
+    ]
+
+
+def get_runtime_module(
+    module_id: str,
+    version: str | None = None,
+    repository: WorkspaceRepository | None = None,
+    *,
+    include_disabled: bool = False,
+) -> ReusableModuleAsset | None:
+    repo = repository or _repository
+    if repo is None:
+        return None
+    return repo.get_reusable_module(
+        module_id,
+        version,
+        include_disabled=include_disabled,
+    )
+
+
 def runtime_script_modules() -> list[ScriptModuleRuntimeView]:
     repo = _repository
     if repo is None:
@@ -229,6 +340,14 @@ def runtime_asset_catalog(
         str(item["id"]): item
         for item in runtime_presets(repo)
     }
+    modules = {
+        (item.id, item.version): item.model_dump(
+            mode="json",
+            by_alias=True,
+            exclude_none=True,
+        )
+        for item in runtime_modules(repo)
+    }
     scripts = (
         repo.list_script_runtime_views()
         if repo is not None
@@ -243,6 +362,7 @@ def runtime_asset_catalog(
         components=components,
         component_versions=component_versions,
         presets=presets,
+        modules=modules,
         script_versions={
             (item.id, item.version)
             for item in scripts

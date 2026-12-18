@@ -15,22 +15,22 @@ import {
   appendAgentInstruction,
   cancelAgentRun,
   generateAgentPatchStream,
+  getAgentRun,
+  resumeAgentRunStream,
   signalAgentPageChanged,
 } from "@/agent/agentApi";
 import { countActions } from "@/behavior/actions";
 import AgentOperations from "@/components/AgentOperations.vue";
 import AgentStudio from "@/components/AgentStudio.vue";
-import BehaviorEditor from "@/components/BehaviorEditor.vue";
 import ComponentStudio from "@/components/ComponentStudio.vue";
 import DesignTokenPanel from "@/components/DesignTokenPanel.vue";
 import IntegrationStudio from "@/components/IntegrationStudio.vue";
 import NodeContextMenu from "@/components/NodeContextMenu.vue";
 import PageRenderer from "@/components/PageRenderer.vue";
 import PresetEditorModal from "@/components/PresetEditorModal.vue";
-import PropertyField from "@/components/PropertyField.vue";
-import StyleInspector from "@/components/StyleInspector.vue";
+import ReusableModulePanel from "@/components/ReusableModulePanel.vue";
 import { listCustomComponents } from "@/components/componentApi";
-import { hasStoredPage, usePageEditor } from "@/editor/usePageEditor";
+import { usePageEditor } from "@/editor/usePageEditor";
 import { findNodeLocation } from "@/editor/pageOperations";
 import {
   allComponentPresets,
@@ -39,7 +39,6 @@ import {
   componentManifests,
   customComponentPresets,
   getComponentDefinition,
-  getNodeShortName,
   getNodeTypeLabel,
   hiddenBuiltinPresetIds,
   hydrateComponentPresetAssets,
@@ -59,20 +58,23 @@ import {
   upsertDesignToken,
 } from "@/registry/designTokens";
 import { usePageRuntime } from "@/runtime/usePageRuntime";
-import type { AgentRunResult } from "@/types/agent";
-import type { CustomComponentManifest } from "@/types/component";
 import type {
-  ActionSpec,
+  AgentAssetSummary,
+  AgentRunResult,
+} from "@/types/agent";
+import type { CustomComponentManifest } from "@/types/component";
+import type { ReusableModuleCandidate } from "@/types/module";
+import type {
   ApiOperationSpec,
   ComponentManifest,
   ComponentNode,
-  ComponentProp,
   ComponentPreset,
   DesignTokenAsset,
   PageDocument,
   ScriptModuleRuntime,
 } from "@/types/page";
 import type { PageVersionItem } from "@/types/workspace";
+import type { ExportVerificationResult } from "@/types/workspace";
 import {
   exportProject,
   getPageVersions,
@@ -81,6 +83,7 @@ import {
   savePageToServer,
   syncDesignTokens,
   syncPresetAssets,
+  verifyProjectExport,
 } from "@/workspace/workspaceApi";
 
 const pageEditor = usePageEditor(samplePageJson as unknown as PageDocument);
@@ -93,25 +96,11 @@ const {
   autosaveLabel,
   canUndo,
   canRedo,
-  dragging,
-  dropTarget,
   duplicateExistingNode,
   removeExistingNode,
+  clearPageContent,
   moveExistingSibling,
-  updateNodeProp,
-  updateNodeDisplayName,
-  setNodeEvent,
-  removeNodeEvent,
-  updateNodeStyle,
-  updateNodeSize,
   detachPreset,
-  canDropAt,
-  dropPositionFor,
-  beginCatalogDrag,
-  beginPresetDrag,
-  beginNodeDrag,
-  clearDrag,
-  dropAt,
   undo,
   redo,
   restoreSnapshot,
@@ -137,31 +126,39 @@ const {
 } = pageRuntime;
 
 const viewMode = ref<"edit" | "run" | "schema">("edit");
-const assetMode = ref<"components" | "tokens">("components");
+const assetMode = ref<"components" | "tokens" | "modules">("components");
 const expandedComponentId = ref<string | null>(null);
 const catalogQuery = ref("");
+const reusableModuleCount = ref(0);
 const snapshotOpen = ref(false);
 const componentStudioOpen = ref(false);
 const integrationStudioOpen = ref(false);
+const resourceLibraryOpen = ref(false);
+const toolsMenuOpen = ref(false);
+const runtimeConsoleOpen = ref(false);
 const contextMenu = ref<{ nodeId: string; x: number; y: number } | null>(null);
 const presetModal = ref<{
   preset?: ComponentPreset;
   sourceNode?: ComponentNode;
   component?: ComponentManifest;
 } | null>(null);
-const resizeHandlePosition = ref<{ left: number; top: number } | null>(null);
-const resizing = ref(false);
-const agentOpen = ref(false);
 const agentOperationsOpen = ref(false);
 const agentBusy = ref(false);
+const agentPauseRequested = ref(false);
 const agentResult = ref<AgentRunResult | null>(null);
 const agentError = ref("");
 const agentNotice = ref("");
 const agentRunId = ref<string | null>(null);
+const agentHistoryReadonly = ref(false);
+const agentHistoryRevision = ref(0);
+const agentReuseCandidates = ref<ReusableModuleCandidate[]>([]);
+const agentUsedAssets = ref<AgentAssetSummary[]>([]);
+const agentArtifactRunId = ref<string | null>(null);
 const agentApplyingPage = ref(false);
 const serverVersions = ref<PageVersionItem[]>([]);
 const serverVersionsLoading = ref(false);
 const exportBusy = ref(false);
+const exportVerification = ref<ExportVerificationResult | null>(null);
 let cloudSaveTimer: number | undefined;
 let workspaceReady = false;
 
@@ -192,33 +189,228 @@ const componentGlyphs: Record<string, string> = {
 const horizontalRulers = [0, 240, 480, 720, 960, 1200];
 const verticalRulers = [0, 320, 640, 960];
 
-function findNodePath(nodeId: string): ComponentNode[] {
-  const path: ComponentNode[] = [];
-  const visit = (node: ComponentNode): boolean => {
-    path.push(node);
-    if (node.id === nodeId) {
-      return true;
-    }
-    for (const child of node.children) {
-      if (visit(child)) {
-        return true;
-      }
-    }
-    path.pop();
-    return false;
-  };
-  visit(page.value.root);
-  return path.length ? path : [page.value.root];
+interface PreviewPreset {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
 }
 
-const selectedPath = computed(() => findNodePath(selectedId.value));
-const selectedManifest = computed(() => {
-  componentCatalogRevision.value;
-  return componentById.get(selectedNode.value.componentId);
-});
-const selectedComponent = computed(() =>
-  getComponentDefinition(selectedNode.value),
+type PreviewResizeAxis = "width" | "height" | "both";
+
+const PREVIEW_STORAGE_KEY = "pageforge.previewViewport.v1";
+const DEFAULT_PREVIEW_SIZE = { width: 960, height: 720 };
+const MIN_PREVIEW_WIDTH = 320;
+const MIN_PREVIEW_HEIGHT = 360;
+const MAX_PREVIEW_WIDTH = 1920;
+const MAX_PREVIEW_HEIGHT = 1600;
+const previewPresets: PreviewPreset[] = [
+  { id: "desktop", label: "桌面", width: 1440, height: 900 },
+  { id: "laptop", label: "笔记本", width: 1280, height: 800 },
+  { id: "tablet", label: "平板", width: 768, height: 1024 },
+  { id: "mobile", label: "手机", width: 390, height: 844 },
+];
+
+const previewWidth = ref(DEFAULT_PREVIEW_SIZE.width);
+const previewHeight = ref(DEFAULT_PREVIEW_SIZE.height);
+const previewResizing = ref<PreviewResizeAxis | null>(null);
+const previewResizeStart = ref<{
+  axis: PreviewResizeAxis;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+} | null>(null);
+
+function clampPreviewSize(
+  width: number,
+  height: number,
+): { width: number; height: number } {
+  const safeWidth = Number.isFinite(width)
+    ? Math.round(width)
+    : DEFAULT_PREVIEW_SIZE.width;
+  const safeHeight = Number.isFinite(height)
+    ? Math.round(height)
+    : DEFAULT_PREVIEW_SIZE.height;
+  return {
+    width: Math.min(
+      MAX_PREVIEW_WIDTH,
+      Math.max(MIN_PREVIEW_WIDTH, safeWidth),
+    ),
+    height: Math.min(
+      MAX_PREVIEW_HEIGHT,
+      Math.max(MIN_PREVIEW_HEIGHT, safeHeight),
+    ),
+  };
+}
+
+function storedPreviewSizes(): Record<
+  string,
+  { width: number; height: number }
+> {
+  try {
+    const raw = window.localStorage.getItem(PREVIEW_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function restorePreviewSize(): void {
+  const stored = storedPreviewSizes()[page.value.id];
+  const next = clampPreviewSize(
+    stored?.width ?? DEFAULT_PREVIEW_SIZE.width,
+    stored?.height ?? DEFAULT_PREVIEW_SIZE.height,
+  );
+  previewWidth.value = next.width;
+  previewHeight.value = next.height;
+}
+
+function persistPreviewSize(): void {
+  try {
+    const sizes = storedPreviewSizes();
+    sizes[page.value.id] = {
+      width: previewWidth.value,
+      height: previewHeight.value,
+    };
+    window.localStorage.setItem(
+      PREVIEW_STORAGE_KEY,
+      JSON.stringify(sizes),
+    );
+  } catch {
+    // Preview dimensions are UI convenience; they never block editing.
+  }
+}
+
+function applyPreviewSize(
+  width: number,
+  height: number,
+  persist = true,
+): void {
+  const next = clampPreviewSize(width, height);
+  previewWidth.value = next.width;
+  previewHeight.value = next.height;
+  if (persist) {
+    persistPreviewSize();
+  }
+}
+
+function applyPreviewPreset(preset: PreviewPreset): void {
+  applyPreviewSize(preset.width, preset.height);
+}
+
+function resetPreviewSize(): void {
+  applyPreviewSize(
+    DEFAULT_PREVIEW_SIZE.width,
+    DEFAULT_PREVIEW_SIZE.height,
+  );
+}
+
+function setPreviewWidthFromInput(event: Event): void {
+  const value = Number((event.target as HTMLInputElement).value);
+  applyPreviewSize(value, previewHeight.value);
+}
+
+function setPreviewHeightFromInput(event: Event): void {
+  const value = Number((event.target as HTMLInputElement).value);
+  applyPreviewSize(previewWidth.value, value);
+}
+
+function startPreviewResize(
+  event: PointerEvent,
+  axis: PreviewResizeAxis,
+): void {
+  if (event.button !== 0) {
+    return;
+  }
+  previewResizeStart.value = {
+    axis,
+    x: event.clientX,
+    y: event.clientY,
+    width: previewWidth.value,
+    height: previewHeight.value,
+  };
+  previewResizing.value = axis;
+  (event.currentTarget as HTMLElement).setPointerCapture?.(
+    event.pointerId,
+  );
+}
+
+function movePreviewResize(event: PointerEvent): void {
+  const start = previewResizeStart.value;
+  if (!start) {
+    return;
+  }
+  const nextWidth =
+    start.axis === "height"
+      ? start.width
+      : start.width + (event.clientX - start.x);
+  const nextHeight =
+    start.axis === "width"
+      ? start.height
+      : start.height + (event.clientY - start.y);
+  applyPreviewSize(nextWidth, nextHeight, false);
+}
+
+function finishPreviewResize(event?: PointerEvent): void {
+  if (!previewResizeStart.value) {
+    return;
+  }
+  if (event) {
+    (event.currentTarget as HTMLElement).releasePointerCapture?.(
+      event.pointerId,
+    );
+  }
+  previewResizeStart.value = null;
+  previewResizing.value = null;
+  persistPreviewSize();
+}
+
+function nudgePreviewResize(
+  event: KeyboardEvent,
+  axis: PreviewResizeAxis,
+): void {
+  const step = event.shiftKey ? 32 : 8;
+  let width = previewWidth.value;
+  let height = previewHeight.value;
+  if (event.key === "ArrowLeft" && axis !== "height") {
+    width -= step;
+  } else if (event.key === "ArrowRight" && axis !== "height") {
+    width += step;
+  } else if (event.key === "ArrowUp" && axis !== "width") {
+    height -= step;
+  } else if (event.key === "ArrowDown" && axis !== "width") {
+    height += step;
+  } else {
+    return;
+  }
+  event.preventDefault();
+  applyPreviewSize(width, height);
+}
+
+const activePreviewPreset = computed(
+  () =>
+    previewPresets.find(
+      (preset) =>
+        preset.width === previewWidth.value &&
+        preset.height === previewHeight.value,
+    )?.id ?? null,
 );
+
+const previewCanvasStyle = computed(() => {
+  const horizontal =
+    previewWidth.value <= 480
+      ? 20
+      : previewWidth.value <= 800
+        ? 32
+        : 46;
+  const vertical = previewWidth.value <= 480 ? 28 : 42;
+  return {
+    padding: `${vertical}px ${horizontal}px 48px`,
+  };
+});
+
 const selectedAgentLabel = computed(
   () =>
     `${getNodeTypeLabel(selectedNode.value)} / ${selectedNode.value.id}`,
@@ -295,6 +487,9 @@ const assetCount = computed(() => {
   if (assetMode.value === "components") {
     return filteredComponents.value.length;
   }
+  if (assetMode.value === "modules") {
+    return reusableModuleCount.value;
+  }
   return designTokens.value.length;
 });
 
@@ -311,19 +506,6 @@ const catalogGroups = computed(() => {
     label: categoryLabels[category] ?? category,
     components,
   }));
-});
-
-const selectedProperties = computed(() => selectedManifest.value?.props ?? []);
-
-const selectedEvents = computed(() => {
-  const prefix = `${selectedNode.value.id}.`;
-  return Object.entries(page.value.behaviors.events)
-    .filter(([key]) => key.startsWith(prefix))
-    .map(([key, actions]) => ({
-      key,
-      eventName: key.slice(prefix.length),
-      actions,
-    }));
 });
 
 const contextNode = computed(() => {
@@ -368,119 +550,6 @@ function canCreatePresetForComponent(componentId: string): boolean {
   );
 }
 
-function propertyValue(property: ComponentProp): unknown {
-  return selectedNode.value.props[property.name] ?? property.default;
-}
-
-function updateProperty(property: ComponentProp, value: unknown): void {
-  updateNodeProp(
-    selectedNode.value.id,
-    property.name,
-    value,
-    `编辑${property.label}`,
-  );
-}
-
-function updateSelectedDisplayName(value: string): void {
-  updateNodeDisplayName(selectedNode.value.id, value);
-}
-
-function updateSelectedEvent(
-  eventName: string,
-  actions: ActionSpec[],
-  label: string,
-): void {
-  setNodeEvent(selectedNode.value.id, eventName, actions, label);
-}
-
-function removeSelectedEvent(eventName: string): void {
-  removeNodeEvent(selectedNode.value.id, eventName);
-}
-
-function updateSelectedStyle(
-  path: string[],
-  value: unknown,
-  label: string,
-): void {
-  updateNodeStyle(selectedNode.value.id, path, value, label);
-}
-
-function handleCatalogDragStart(
-  event: DragEvent,
-  component: ComponentManifest,
-): void {
-  if (viewMode.value !== "edit") {
-    event.preventDefault();
-    return;
-  }
-  beginCatalogDrag(component.id, event);
-}
-
-function handlePresetDragStart(
-  event: DragEvent,
-  preset: ComponentPreset,
-): void {
-  if (viewMode.value !== "edit") {
-    event.preventDefault();
-    return;
-  }
-  beginPresetDrag(preset.id, event);
-}
-
-function handleNodeDragStart(event: DragEvent, nodeId: string): void {
-  beginNodeDrag(nodeId, event);
-}
-
-function handleNodeDragOver(event: DragEvent, targetId: string): void {
-  if (viewMode.value !== "edit") {
-    return;
-  }
-  const position = dropPositionFor(event, targetId);
-  if (!canDropAt(targetId, position)) {
-    dropTarget.value = null;
-    return;
-  }
-
-  event.preventDefault();
-  if (event.dataTransfer) {
-    event.dataTransfer.dropEffect =
-      dragging.value?.type === "node" ? "move" : "copy";
-  }
-  dropTarget.value = { nodeId: targetId, position };
-}
-
-function handleNodeDrop(event: DragEvent, targetId: string): void {
-  if (viewMode.value !== "edit") {
-    return;
-  }
-  const position = dropPositionFor(event, targetId);
-  dropAt(targetId, position);
-}
-
-function handleCanvasDragOver(event: DragEvent): void {
-  if (
-    viewMode.value !== "edit" ||
-    !canDropAt(page.value.root.id, "inside")
-  ) {
-    return;
-  }
-
-  event.preventDefault();
-  if (event.dataTransfer) {
-    event.dataTransfer.dropEffect =
-      dragging.value?.type === "node" ? "move" : "copy";
-  }
-  dropTarget.value = { nodeId: page.value.root.id, position: "inside" };
-}
-
-function handleCanvasDrop(event: DragEvent): void {
-  if (viewMode.value !== "edit") {
-    return;
-  }
-  event.preventDefault();
-  dropAt(page.value.root.id, "inside");
-}
-
 function openContextMenu(event: MouseEvent, nodeId: string): void {
   selectNode(nodeId);
   contextMenu.value = {
@@ -492,6 +561,13 @@ function openContextMenu(event: MouseEvent, nodeId: string): void {
 
 function closeContextMenu(): void {
   contextMenu.value = null;
+}
+
+async function modifyContextNodeWithAgent(nodeId: string): Promise<void> {
+  selectNode(nodeId);
+  closeContextMenu();
+  await nextTick();
+  document.getElementById("agent-instruction")?.focus();
 }
 
 function runCurrentContextAction(action: (nodeId: string) => void): void {
@@ -549,6 +625,25 @@ async function restoreServerVersion(version: PageVersionItem): Promise<void> {
 async function downloadProject(): Promise<void> {
   exportBusy.value = true;
   try {
+    if (!exportVerification.value) {
+      const verification = await verifyProjectExport(page.value);
+      if (!verification.valid) {
+        const issues = verification.checks
+          .filter((check) => check.status === "failed")
+          .map((check) => check.message)
+          .join("；");
+        throw new Error(
+          issues || "导出工程未通过构建验证，请修复后重试。",
+        );
+      }
+      exportVerification.value = verification;
+      if (!verification.buildChecked) {
+        window.alert(
+          "结构校验通过，但当前后端缺少前端构建环境，未执行 Vue 生产构建。再次点击可下载。",
+        );
+      }
+      return;
+    }
     const { blob, filename } = await exportProject(page.value);
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -564,6 +659,26 @@ async function downloadProject(): Promise<void> {
     exportBusy.value = false;
   }
 }
+
+const exportActionLabel = computed(() => {
+  if (exportBusy.value) {
+    return "校验构建中";
+  }
+  if (!exportVerification.value) {
+    return "校验并导出";
+  }
+  return exportVerification.value.buildChecked
+    ? "下载已验证 ZIP"
+    : "下载 ZIP（仅结构校验）";
+});
+
+watch(
+  page,
+  () => {
+    exportVerification.value = null;
+  },
+  { deep: true },
+);
 
 function openCreatePresetForNode(nodeId: string): void {
   const node = allNodes.value.find((item) => item.id === nodeId);
@@ -649,6 +764,65 @@ function deletePreset(preset: ComponentPreset): void {
   }
 }
 
+async function clearPageWithConfirmation(): Promise<void> {
+  if (agentBusy.value) {
+    window.alert("Agent 正在运行，请先停止或等待当前任务完成后再清空页面。");
+    return;
+  }
+  const nodeCount = Math.max(0, allNodes.value.length - 1);
+  const stateKeyCount = Object.keys(page.value.state).length;
+  const behaviorBindingCount = Object.keys(
+    page.value.behaviors.bindings ?? {},
+  ).length;
+  const behaviorEventCount = Object.keys(page.value.behaviors.events).length;
+  if (
+    nodeCount +
+      stateKeyCount +
+      behaviorBindingCount +
+      behaviorEventCount ===
+    0
+  ) {
+    window.alert("当前页面已经是空的。");
+    toolsMenuOpen.value = false;
+    return;
+  }
+  const accepted = window.confirm(
+    `将清空页面“${page.value.name}”：\n` +
+      `• ${nodeCount} 个组件\n` +
+      `• ${stateKeyCount} 项页面状态\n` +
+      `• ${behaviorBindingCount} 项数据绑定\n` +
+      `• ${behaviorEventCount} 项事件\n\n` +
+      "页面名称和根容器会保留。清空会生成撤销记录和页面快照，是否继续？",
+  );
+  toolsMenuOpen.value = false;
+  if (!accepted) {
+    return;
+  }
+  if (!clearPageContent()) {
+    return;
+  }
+  if (agentResult.value || agentRunId.value) {
+    resetAgentResult();
+  }
+  agentNotice.value = "页面已清空；可通过“撤销”或“版本”恢复。";
+  if (workspaceReady) {
+    if (cloudSaveTimer !== undefined) {
+      window.clearTimeout(cloudSaveTimer);
+      cloudSaveTimer = undefined;
+    }
+    try {
+      await savePageToServer(page.value, "清空页面");
+      if (cloudSaveTimer !== undefined) {
+        window.clearTimeout(cloudSaveTimer);
+        cloudSaveTimer = undefined;
+      }
+    } catch {
+      agentNotice.value =
+        "页面已在本地清空，但保存到后端失败；请等待自动保存或手动重试。";
+    }
+  }
+}
+
 function resetPreset(preset: ComponentPreset): void {
   if (!isBuiltinPresetModified(preset.id)) {
     return;
@@ -706,19 +880,18 @@ async function bootstrapWorkspace(): Promise<void> {
       workspace.hiddenPresetIds,
     );
     hydrateDesignTokens(workspace.designTokens);
-    if (!hasStoredPage()) {
-      applyExternalPage(
-        workspace.page,
-        "加载云端页面",
-        workspace.page.root.children[0]?.id,
-      );
-    } else {
-      await savePageToServer(page.value, "同步本地页面");
-    }
-    await Promise.all([syncPresetCatalog(), syncTokenCatalog()]);
-    for (const component of await listCustomComponents()) {
-      registerCustomComponentManifest(component.manifest);
-    }
+    await Promise.all([
+      syncPresetCatalog(),
+      syncTokenCatalog(),
+      refreshCustomComponentCatalog(),
+    ]);
+    // The server page is authoritative when available. The browser copy
+    // remains a snapshot instead of overwriting an Agent result on reload.
+    applyExternalPage(
+      workspace.page,
+      "加载云端页面",
+      workspace.page.root.children[0]?.id,
+    );
     workspaceReady = true;
   } catch {
     // The editor continues with browser-local persistence.
@@ -733,6 +906,12 @@ function handleComponentDeleted(componentId: string): void {
   removeCustomComponentManifest(componentId);
 }
 
+async function refreshCustomComponentCatalog(): Promise<void> {
+  for (const component of await listCustomComponents()) {
+    registerCustomComponentManifest(component.manifest);
+  }
+}
+
 async function refreshIntegrationRuntime(): Promise<void> {
   try {
     const workspace = await getWorkspace(page.value.id);
@@ -741,71 +920,6 @@ async function refreshIntegrationRuntime(): Promise<void> {
   } catch {
     // The current run snapshot stays available until the next successful load.
   }
-}
-
-function updateResizeHandle(): void {
-  if (
-    viewMode.value !== "edit" ||
-    selectedNode.value.id === page.value.root.id
-  ) {
-    resizeHandlePosition.value = null;
-    return;
-  }
-  const element = document.querySelector<HTMLElement>(
-    `[data-node-id="${CSS.escape(selectedNode.value.id)}"]`,
-  );
-  if (!element) {
-    resizeHandlePosition.value = null;
-    return;
-  }
-  const rect = element.getBoundingClientRect();
-  resizeHandlePosition.value = {
-    left: rect.right - 7,
-    top: rect.bottom - 7,
-  };
-}
-
-function startResize(event: PointerEvent): void {
-  if (
-    viewMode.value !== "edit" ||
-    selectedNode.value.id === page.value.root.id
-  ) {
-    return;
-  }
-  const element = document.querySelector<HTMLElement>(
-    `[data-node-id="${CSS.escape(selectedNode.value.id)}"]`,
-  );
-  if (!element) {
-    return;
-  }
-
-  event.preventDefault();
-  event.stopPropagation();
-  const rect = element.getBoundingClientRect();
-  const startX = event.clientX;
-  const startY = event.clientY;
-  const startWidth = rect.width;
-  const startHeight = rect.height;
-  const nodeId = selectedNode.value.id;
-  resizing.value = true;
-
-  const handleMove = (moveEvent: PointerEvent): void => {
-    const width = Math.max(80, startWidth + moveEvent.clientX - startX);
-    const height = Math.max(32, startHeight + moveEvent.clientY - startY);
-    updateNodeSize(nodeId, width, height);
-    void nextTick(updateResizeHandle);
-  };
-  const handleEnd = (): void => {
-    resizing.value = false;
-    window.removeEventListener("pointermove", handleMove);
-    window.removeEventListener("pointerup", handleEnd);
-    window.removeEventListener("pointercancel", handleEnd);
-    void nextTick(updateResizeHandle);
-  };
-
-  window.addEventListener("pointermove", handleMove);
-  window.addEventListener("pointerup", handleEnd, { once: true });
-  window.addEventListener("pointercancel", handleEnd, { once: true });
 }
 
 function formatSnapshotTime(isoTime: string): string {
@@ -831,17 +945,21 @@ function setViewMode(mode: "edit" | "run" | "schema"): void {
   viewMode.value = mode;
 }
 
-function toggleAgent(): void {
-  agentOpen.value = !agentOpen.value;
-}
-
-async function runAgent(instruction: string): Promise<void> {
-  agentOpen.value = true;
+async function runAgent(
+  instruction: string,
+  conversationId?: string,
+  allowClarification = true,
+): Promise<void> {
   agentBusy.value = true;
+  agentPauseRequested.value = false;
   agentError.value = "";
   agentNotice.value = "";
   agentResult.value = null;
+  agentReuseCandidates.value = [];
+  agentUsedAssets.value = [];
+  agentArtifactRunId.value = null;
   agentRunId.value = null;
+  agentHistoryReadonly.value = false;
   try {
     const removedReferences = repairPageBehaviors();
     if (removedReferences > 0) {
@@ -865,26 +983,152 @@ async function runAgent(instruction: string): Promise<void> {
           console.info("[PageForge Agent]", event.data);
         }
       },
+      conversationId,
+      allowClarification,
     );
     agentRunId.value = agentResult.value.runId ?? agentRunId.value;
   } catch (error) {
     agentError.value =
       error instanceof Error ? error.message : "Agent 请求失败。";
   } finally {
+    agentPauseRequested.value = false;
     agentBusy.value = false;
+    agentHistoryRevision.value += 1;
   }
 }
 
-async function cancelRunningAgent(): Promise<void> {
-  if (!agentRunId.value) {
+async function resumeRunningAgent(runId: string): Promise<void> {
+  if (agentBusy.value) {
     return;
   }
+  const previousResult = agentResult.value;
+  const previousReadonly = agentHistoryReadonly.value;
+  agentBusy.value = true;
+  agentPauseRequested.value = false;
+  agentError.value = "";
+  agentNotice.value = "正在从检查点继续上次运行…";
+  agentResult.value = null;
+  agentHistoryReadonly.value = false;
   try {
-    await cancelAgentRun(agentRunId.value);
-    agentNotice.value = "已发送取消请求，将在当前节点结束后停止。";
+    if (cloudSaveTimer !== undefined) {
+      window.clearTimeout(cloudSaveTimer);
+      cloudSaveTimer = undefined;
+    }
+    if (workspaceReady) {
+      await savePageToServer(page.value, "Agent 继续前保存");
+    }
+    agentRunId.value = runId;
+    agentResult.value = await resumeAgentRunStream(
+      runId,
+      (event) => {
+        if (event.event === "run") {
+          agentRunId.value = event.data.runId;
+        } else if (event.event === "trace") {
+          console.info("[PageForge Agent]", event.data);
+        }
+      },
+    );
+    agentRunId.value = agentResult.value.runId ?? runId;
+    agentNotice.value =
+      agentResult.value.status === "awaiting_confirmation"
+        ? "已从检查点继续完成，等待确认。"
+        : "";
+  } catch (error) {
+    agentResult.value = previousResult;
+    agentHistoryReadonly.value = previousReadonly;
+    agentNotice.value = "";
+    agentError.value =
+      error instanceof Error ? error.message : "继续 Agent 运行失败。";
+  } finally {
+    agentPauseRequested.value = false;
+    agentBusy.value = false;
+    agentHistoryRevision.value += 1;
+  }
+}
+
+async function answerAgentClarification(answer: string): Promise<void> {
+  const result = agentResult.value;
+  if (
+    !result ||
+    result.status !== "needs_clarification" ||
+    !result.plan
+  ) {
+    return;
+  }
+  const original = result.plan.goal || result.plan.summary;
+  const assumptions = result.plan.clarification?.assumptions ?? [];
+  const supplied = answer.trim();
+  const clarification = supplied
+    ? supplied
+    : `按默认假设继续：${assumptions.join("；") || "采用合理默认值。"}`;
+  await runAgent(
+    [
+      `原始需求：${original}`,
+      `澄清回答：${clarification}`,
+      "请基于以上信息直接执行，不要再次请求澄清。",
+    ].join("\n"),
+    result.conversationId ?? undefined,
+    false,
+  );
+}
+
+async function openAgentRun(runId: string): Promise<void> {
+  agentHistoryReadonly.value = true;
+  agentError.value = "";
+  agentNotice.value = "";
+  try {
+    const record = await getAgentRun(runId);
+    agentRunId.value = record.id;
+    agentError.value = record.error ?? "";
+    agentResult.value = record.result ?? null;
+    agentReuseCandidates.value = record.result?.reuseCandidates ?? [];
+    agentUsedAssets.value = record.result?.usedAssets ?? [];
+    agentArtifactRunId.value = record.id;
+    agentHistoryReadonly.value = true;
+    agentNotice.value =
+      record.status === "applied"
+        ? "历史记录：该修改已应用，仅查看执行详情。"
+        : "历史记录：正在只读查看执行详情。";
   } catch (error) {
     agentError.value =
-      error instanceof Error ? error.message : "取消 Agent 运行失败。";
+      error instanceof Error ? error.message : "加载历史执行详情失败。";
+    agentResult.value = null;
+    agentReuseCandidates.value = [];
+    agentUsedAssets.value = [];
+    agentArtifactRunId.value = null;
+    agentRunId.value = null;
+  }
+}
+
+function resetAgentResult(): void {
+  agentResult.value = null;
+  agentError.value = "";
+  agentNotice.value = "";
+  agentReuseCandidates.value = [];
+  agentUsedAssets.value = [];
+  agentArtifactRunId.value = null;
+  agentRunId.value = null;
+  agentHistoryReadonly.value = false;
+  agentPauseRequested.value = false;
+}
+
+async function cancelRunningAgent(): Promise<void> {
+  if (!agentRunId.value || agentPauseRequested.value) {
+    return;
+  }
+  agentPauseRequested.value = true;
+  try {
+    const response = await cancelAgentRun(agentRunId.value);
+    if (response.status === "cancel_requested") {
+      agentNotice.value =
+        "已请求暂停，将在当前安全点保存检查点并停止后续步骤。";
+    } else {
+      agentPauseRequested.value = false;
+    }
+  } catch (error) {
+    agentPauseRequested.value = false;
+    agentError.value =
+      error instanceof Error ? error.message : "暂停 Agent 运行失败。";
   }
 }
 
@@ -914,11 +1158,53 @@ async function confirmAgentPatch(): Promise<void> {
     return;
   }
 
+  const confirmHighRisk = Boolean(
+    result.changeRisk?.requiresConfirmation,
+  );
+  if (confirmHighRisk) {
+    const risk = result.changeRisk;
+    const details = risk?.reasons.length
+      ? `\n\n${risk.reasons.map((reason) => `• ${reason}`).join("\n")}`
+      : "";
+    const accepted = window.confirm(
+      `这是高风险页面修改。${details}\n\n` +
+        `现有节点 ${risk?.existingNodeCount ?? 0} 个，` +
+        `预计删除 ${risk?.removedNodeCount ?? 0} 个、` +
+        `新增 ${risk?.addedNodeCount ?? 0} 个。\n\n` +
+        "确认后会立即替换当前页面。是否继续？",
+    );
+    if (!accepted) {
+      return;
+    }
+  }
+
   agentBusy.value = true;
   agentApplyingPage.value = true;
   agentError.value = "";
   try {
-    const applied = await applyAgentRun(agentRunId.value);
+    let applied: Awaited<ReturnType<typeof applyAgentRun>>;
+    try {
+      applied = await applyAgentRun(
+        agentRunId.value,
+        confirmHighRisk,
+      );
+    } catch (error) {
+      if (
+        !confirmHighRisk &&
+        error instanceof Error &&
+        error.message.includes("高风险操作")
+      ) {
+        const accepted = window.confirm(
+          `${error.message}\n\n是否确认继续应用这次修改？`,
+        );
+        if (!accepted) {
+          return;
+        }
+        applied = await applyAgentRun(agentRunId.value, true);
+      } else {
+        throw error;
+      }
+    }
     if (!applied.applied || !applied.page) {
       agentError.value =
         applied.issues.map((issue) => issue.message).join("；") ||
@@ -931,15 +1217,32 @@ async function confirmAgentPatch(): Promise<void> {
       result.plan?.summary ??
       result.patch?.summary ??
       "Agent 页面修改";
+    let resourceRefreshFailed = false;
+    try {
+      await Promise.all([
+        refreshCustomComponentCatalog(),
+        refreshIntegrationRuntime(),
+      ]);
+    } catch {
+      resourceRefreshFailed = true;
+    }
+    const appliedRunId = agentRunId.value;
+    agentArtifactRunId.value = appliedRunId;
     agentRunId.value = null;
     applyExternalPage(
       applied.page,
       `Agent：${summary}`,
       addedNodeId,
     );
-    agentNotice.value = `已应用：${summary}`;
+    agentNotice.value = resourceRefreshFailed
+      ? `已应用：${summary}。资源目录刷新失败，请刷新页面确认新组件或脚本已加载。`
+      : `已应用：${summary}`;
     agentResult.value = null;
     agentError.value = "";
+    agentReuseCandidates.value = applied.reuseCandidates ?? [];
+    agentUsedAssets.value = applied.usedAssets ?? [];
+    agentHistoryReadonly.value = false;
+    agentHistoryRevision.value += 1;
   } catch (error) {
     agentError.value =
       error instanceof Error ? error.message : "应用 Agent 修改失败。";
@@ -950,9 +1253,7 @@ async function confirmAgentPatch(): Promise<void> {
 }
 
 function discardAgentPatch(): void {
-  agentResult.value = null;
-  agentError.value = "";
-  agentNotice.value = "";
+  resetAgentResult();
 }
 
 function handleRuntimeEvent(
@@ -976,6 +1277,8 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
   if (event.key === "Escape") {
     closeContextMenu();
     snapshotOpen.value = false;
+    toolsMenuOpen.value = false;
+    resourceLibraryOpen.value = false;
     presetModal.value = null;
     closeToast();
     closeModal();
@@ -1010,21 +1313,24 @@ function handleGlobalPointerDown(event: PointerEvent): void {
   ) {
     snapshotOpen.value = false;
   }
+  if (
+    toolsMenuOpen.value &&
+    !target.closest(".tools-popover") &&
+    !target.closest("[data-tools-toggle]")
+  ) {
+    toolsMenuOpen.value = false;
+  }
 }
 
 onMounted(() => {
+  restorePreviewSize();
   window.addEventListener("keydown", handleGlobalKeydown);
   window.addEventListener("pointerdown", handleGlobalPointerDown);
-  window.addEventListener("resize", updateResizeHandle);
-  window.addEventListener("scroll", updateResizeHandle, true);
-  void nextTick(updateResizeHandle);
   void bootstrapWorkspace();
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleGlobalKeydown);
   window.removeEventListener("pointerdown", handleGlobalPointerDown);
-  window.removeEventListener("resize", updateResizeHandle);
-  window.removeEventListener("scroll", updateResizeHandle, true);
   if (cloudSaveTimer !== undefined) {
     window.clearTimeout(cloudSaveTimer);
     void savePageToServer(page.value, "关闭页面前保存").catch(() => {
@@ -1033,15 +1339,13 @@ onBeforeUnmount(() => {
   }
 });
 
-watch(
-  () => [selectedId.value, viewMode.value, page.value] as const,
-  () => {
-    void nextTick(updateResizeHandle);
-  },
-  { deep: true, flush: "post" },
-);
-
 watch(page, scheduleCloudSave, { deep: true });
+watch(
+  () => page.value.id,
+  () => {
+    restorePreviewSize();
+  },
+);
 </script>
 
 <template>
@@ -1072,237 +1376,30 @@ watch(page, scheduleCloudSave, { deep: true });
     </header>
 
     <div class="workbench">
-      <aside class="catalog-panel" aria-label="组件资源">
-        <div class="panel-title">
-          <div>
-            <span class="panel-kicker">组件资源</span>
-              <h2>
-                {{
-                  assetMode === "components"
-                    ? "组件与预设"
-                    : "样式变量"
-                }}
-              </h2>
-          </div>
-            <span class="panel-count">
-              {{ assetCount }}
-            </span>
-        </div>
-
-          <div class="asset-tabs" role="tablist" aria-label="组件资源类型">
-            <button
-              type="button"
-              role="tab"
-              :aria-selected="assetMode === 'components'"
-              :class="{ active: assetMode === 'components' }"
-              @click="assetMode = 'components'"
-            >
-              组件
-            </button>
-            <button
-              type="button"
-              role="tab"
-              :aria-selected="assetMode === 'tokens'"
-              :class="{ active: assetMode === 'tokens' }"
-              @click="assetMode = 'tokens'"
-            >
-              样式变量
-            </button>
-          </div>
-
-        <label v-if="assetMode === 'components'" class="search-field">
-            <span class="sr-only">
-              搜索组件或预设
-            </span>
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="11" cy="11" r="6"></circle>
-            <path d="m16 16 4 4"></path>
-          </svg>
-          <input
-            v-model="catalogQuery"
-            type="search"
-            placeholder="搜索组件、预设名称或用途"
-          />
-        </label>
-
-        <div class="catalog-scroll">
-          <template v-if="assetMode === 'components'">
-            <section
-              v-for="group in catalogGroups"
-              :key="group.category"
-              class="catalog-group"
-            >
-              <div class="group-heading">
-                <span>{{ group.label }}</span>
-                <span>{{ group.components.length }}</span>
-              </div>
-
-              <section
-                v-for="component in group.components"
-                :key="component.id"
-                class="catalog-component"
-              >
-                <article
-                  class="catalog-item"
-                  :class="{
-                    'catalog-item--fixed': component.id === 'layout.page',
-                    'catalog-item--expanded':
-                      expandedComponentId === component.id,
-                    'catalog-item--dragging':
-                      dragging?.type === 'catalog' &&
-                      dragging.componentId === component.id,
-                  }"
-                  :draggable="
-                    viewMode === 'edit' && component.id !== 'layout.page'
-                  "
-                  :aria-expanded="expandedComponentId === component.id"
-                  @click="toggleComponentPresets(component.id)"
-                  @dragstart="handleCatalogDragStart($event, component)"
-                  @dragend="clearDrag"
-                >
-                  <span class="asset-glyph" aria-hidden="true">
-                    {{ iconFor(component.id) }}
-                  </span>
-                  <span class="asset-copy">
-                    <strong>{{ component.title }}</strong>
-                    <span>{{ component.description }}</span>
-                  </span>
-                  <span class="asset-kind">
-                    {{
-                      presetsForComponent(component.id, false).length
-                    }}
-                    预设
-                  </span>
-                  <span class="catalog-item__chevron" aria-hidden="true">
-                    {{
-                      expandedComponentId === component.id ? "−" : "+"
-                    }}
-                  </span>
-                </article>
-
-                <div
-                  v-if="expandedComponentId === component.id"
-                  class="component-presets"
-                >
-                  <div class="component-presets__bar">
-                    <span>
-                      该组件的预设 · 拖入画布即可复用属性与样式
-                    </span>
-                    <button
-                      type="button"
-                      :disabled="
-                        !canCreatePresetForComponent(component.id)
-                      "
-                      :title="
-                        canCreatePresetForComponent(component.id)
-                          ? '使用当前选中实例的属性与样式创建预设'
-                          : '先在画布中选中这个组件的实例'
-                      "
-                      @click.stop="
-                        openCreatePresetForNode(selectedNode.id)
-                      "
-                    >
-                      从当前实例添加
-                    </button>
-                  </div>
-
-                  <article
-                    v-for="preset in presetsForComponent(component.id)"
-                    :key="preset.id"
-                    class="preset-card preset-card--nested"
-                    :class="{
-                      'catalog-item--dragging':
-                        dragging?.type === 'preset' &&
-                        dragging.presetId === preset.id,
-                    }"
-                    :draggable="viewMode === 'edit'"
-                    @dragstart="handlePresetDragStart($event, preset)"
-                    @dragend="clearDrag"
-                  >
-                    <div class="preset-card__heading">
-                      <span class="asset-glyph" aria-hidden="true">
-                        {{ iconFor(preset.componentId) }}
-                      </span>
-                      <div>
-                        <strong>{{ preset.title }}</strong>
-                        <span>
-                          {{
-                            isBuiltinPreset(preset.id)
-                              ? isBuiltinPresetModified(preset.id)
-                                ? "系统默认 · 已修改"
-                                : "系统默认"
-                              : "自定义预设"
-                          }}
-                        </span>
-                      </div>
-                    </div>
-                    <p>{{ preset.description }}</p>
-                    <div class="preset-tags">
-                      <span
-                        v-for="tag in preset.tags.slice(0, 3)"
-                        :key="tag"
-                      >
-                        {{ tag }}
-                      </span>
-                    </div>
-                    <div class="preset-card__actions">
-                      <button
-                        type="button"
-                        @click.stop="openEditPreset(preset)"
-                      >
-                        编辑
-                      </button>
-                      <button
-                        v-if="isBuiltinPresetModified(preset.id)"
-                        type="button"
-                        @click.stop="resetPreset(preset)"
-                      >
-                        恢复默认
-                      </button>
-                      <button
-                        v-if="!isBuiltinPreset(preset.id)"
-                        type="button"
-                        @click.stop="deletePreset(preset)"
-                      >
-                        删除
-                      </button>
-                    </div>
-                  </article>
-
-                  <p
-                    v-if="presetsForComponent(component.id).length === 0"
-                    class="catalog-empty catalog-empty--nested"
-                  >
-                    没有匹配的预设，可在右侧画布选中实例后保存为预设。
-                  </p>
-                </div>
-              </section>
-            </section>
-
-            <p v-if="catalogGroups.length === 0" class="catalog-empty">
-              没有匹配的组件。换一个名称，或清空搜索。
-            </p>
-          </template>
-
-          <DesignTokenPanel
-            v-else
-            @add="addDesignToken"
-            @update="updateDesignToken"
-            @remove="deleteDesignToken"
-          />
-        </div>
-
-        <div class="rail-footer">
-          <span class="stage-tag">拖拽</span>
-          <p>
-            {{
-              assetMode === "components"
-                ? "拖到容器中部可嵌套；拖到边缘可调整顺序。"
-                : "样式变量（Design Token）用于全局复用样式值，不是 AI Token 用量。"
-            }}
-          </p>
-        </div>
-      </aside>
+      <AgentStudio
+        :busy="agentBusy"
+        :result="agentResult"
+        :error="agentError"
+        :notice="agentNotice"
+        :selected-label="selectedAgentLabel"
+        :page-id="page.id"
+        :can-cancel="Boolean(agentRunId)"
+        :pausing="agentPauseRequested"
+        :readonly-result="agentHistoryReadonly"
+        :history-revision="agentHistoryRevision"
+        :reuse-candidates="agentReuseCandidates"
+        :used-assets="agentUsedAssets"
+        :candidate-run-id="agentArtifactRunId"
+        @run="runAgent"
+        @resume="resumeRunningAgent"
+        @clarify="answerAgentClarification"
+        @amend="sendAgentAmendment"
+        @cancel="cancelRunningAgent"
+        @confirm="confirmAgentPatch"
+        @discard="discardAgentPatch"
+        @reset="resetAgentResult"
+        @open-run="openAgentRun"
+      />
 
       <main class="editor-column">
         <div class="editor-toolbar">
@@ -1310,7 +1407,7 @@ watch(page, scheduleCloudSave, { deep: true });
             <h1>{{ page.name }}</h1>
             <div>
               <code>{{ page.id }}</code>
-              <span>桌面画布</span>
+              <span>页面预览</span>
             </div>
           </div>
 
@@ -1341,7 +1438,7 @@ watch(page, scheduleCloudSave, { deep: true });
                 :class="{ active: viewMode === 'edit' }"
                 @click="setViewMode('edit')"
               >
-                编辑画布
+                页面预览
               </button>
               <button
                 type="button"
@@ -1377,32 +1474,71 @@ watch(page, scheduleCloudSave, { deep: true });
               :disabled="exportBusy"
               @click="downloadProject"
             >
-              {{ exportBusy ? "导出中" : "导出 Vue" }}
+              {{ exportActionLabel }}
             </button>
 
-            <button
-              class="snapshot-toggle"
-              type="button"
-              @click="componentStudioOpen = true"
-            >
-              组件工坊
-            </button>
-
-            <button
-              class="snapshot-toggle"
-              type="button"
-              @click="integrationStudioOpen = true"
-            >
-              代码与接口
-            </button>
-
-            <button
-              class="snapshot-toggle"
-              type="button"
-              @click="agentOperationsOpen = true"
-            >
-              Agent 记忆与评测
-            </button>
+            <div class="tools-menu">
+              <button
+                class="snapshot-toggle"
+                type="button"
+                data-tools-toggle
+                :aria-expanded="toolsMenuOpen"
+                @click="toolsMenuOpen = !toolsMenuOpen"
+              >
+                更多
+              </button>
+              <div v-if="toolsMenuOpen" class="tools-popover">
+                <button
+                  type="button"
+                  @click="
+                    resourceLibraryOpen = true;
+                    toolsMenuOpen = false;
+                  "
+                >
+                  <strong>资源管理</strong>
+                  <span>审核自动沉淀的模块、组件与预设</span>
+                </button>
+                <button
+                  type="button"
+                  @click="
+                    componentStudioOpen = true;
+                    toolsMenuOpen = false;
+                  "
+                >
+                  <strong>组件工坊</strong>
+                  <span>新建、预览和修改自定义组件</span>
+                </button>
+                <button
+                  type="button"
+                  @click="
+                    integrationStudioOpen = true;
+                    toolsMenuOpen = false;
+                  "
+                >
+                  <strong>代码与接口</strong>
+                  <span>管理脚本和接口的版本</span>
+                </button>
+                <button
+                  type="button"
+                  @click="
+                    agentOperationsOpen = true;
+                    toolsMenuOpen = false;
+                  "
+                >
+                  <strong>Agent 记忆与评测</strong>
+                  <span>查看运行记录、记忆与离线回归</span>
+                </button>
+                <button
+                  type="button"
+                  class="tool-danger"
+                  :disabled="agentBusy"
+                  @click="clearPageWithConfirmation"
+                >
+                  <strong>清空页面</strong>
+                  <span>移除全部组件、页面状态、绑定与事件</span>
+                </button>
+              </div>
+            </div>
 
             <div v-if="snapshotOpen" class="snapshot-popover">
               <div class="snapshot-popover__heading">
@@ -1463,45 +1599,172 @@ watch(page, scheduleCloudSave, { deep: true });
 
           <div
             class="canvas-stage"
-            :class="{ 'canvas-stage--dragging': Boolean(dragging) }"
-            @dragover="handleCanvasDragOver"
-            @drop="handleCanvasDrop"
+            :class="{ 'canvas-stage--resizing': previewResizing }"
           >
-            <div v-if="dragging" class="canvas-drop-hint">
-              放到已有节点内部，或放在页面空白区域追加
+            <div
+              v-if="viewMode !== 'schema'"
+              class="preview-workspace"
+            >
+              <section
+                class="preview-shell"
+                :class="{
+                  'preview-shell--resizing': previewResizing,
+                }"
+                :style="{ width: `${previewWidth}px` }"
+                aria-label="可调整大小的页面预览"
+              >
+                <header class="preview-size-bar">
+                  <div
+                    class="preview-size-presets"
+                    role="group"
+                    aria-label="设备预览尺寸"
+                  >
+                    <button
+                      v-for="preset in previewPresets"
+                      :key="preset.id"
+                      type="button"
+                      :aria-pressed="activePreviewPreset === preset.id"
+                      :class="{
+                        active: activePreviewPreset === preset.id,
+                      }"
+                      @click="applyPreviewPreset(preset)"
+                    >
+                      <span>{{ preset.label }}</span>
+                      <small>
+                        {{ preset.width }}×{{ preset.height }}
+                      </small>
+                    </button>
+                  </div>
+
+                  <div class="preview-size-inputs">
+                    <span
+                      v-if="!activePreviewPreset"
+                      class="preview-size-custom"
+                    >
+                      自定义
+                    </span>
+                    <label>
+                      <span>宽</span>
+                      <input
+                        type="number"
+                        :min="MIN_PREVIEW_WIDTH"
+                        :max="MAX_PREVIEW_WIDTH"
+                        step="1"
+                        :value="previewWidth"
+                        aria-label="预览宽度"
+                        @change="setPreviewWidthFromInput"
+                      />
+                    </label>
+                    <span aria-hidden="true">×</span>
+                    <label>
+                      <span>高</span>
+                      <input
+                        type="number"
+                        :min="MIN_PREVIEW_HEIGHT"
+                        :max="MAX_PREVIEW_HEIGHT"
+                        step="1"
+                        :value="previewHeight"
+                        aria-label="预览高度"
+                        @change="setPreviewHeightFromInput"
+                      />
+                    </label>
+                    <button
+                      class="preview-size-reset"
+                      type="button"
+                      @click="resetPreviewSize"
+                    >
+                      重置
+                    </button>
+                  </div>
+                </header>
+
+                <div
+                  class="preview-window"
+                  :style="{
+                    width: `${previewWidth}px`,
+                    height: `${previewHeight}px`,
+                  }"
+                >
+                  <article class="page-frame">
+                    <div class="frame-meta">
+                      <span>
+                        {{ viewMode === "run" ? "运行预览" : "页面预览" }}
+                      </span>
+                      <span>
+                        {{ previewWidth }} × {{ previewHeight }} ·
+                        {{
+                          viewMode === "run"
+                            ? "交互已启用"
+                            : "点击选中，右键操作"
+                        }}
+                      </span>
+                    </div>
+                    <div
+                      class="canvas-page"
+                      :style="previewCanvasStyle"
+                    >
+                      <PageRenderer
+                        :nodes="[page.root]"
+                        :selected-id="selectedId"
+                        :runtime="pageRuntime"
+                        :interactive="viewMode === 'run'"
+                        :editable="viewMode === 'edit'"
+                        viewport-height-mode="container"
+                        @select="selectNode"
+                        @context-menu="openContextMenu"
+                        @runtime-event="handleRuntimeEvent"
+                      />
+                    </div>
+                  </article>
+
+                  <button
+                    class="preview-resize-handle preview-resize-handle--right"
+                    type="button"
+                    aria-label="调整预览窗口宽度"
+                    title="拖动调整宽度"
+                    @pointerdown.prevent="
+                      startPreviewResize($event, 'width')
+                    "
+                    @pointermove="movePreviewResize"
+                    @pointerup="finishPreviewResize"
+                    @pointercancel="finishPreviewResize"
+                    @keydown="
+                      nudgePreviewResize($event, 'width')
+                    "
+                  ></button>
+                  <button
+                    class="preview-resize-handle preview-resize-handle--bottom"
+                    type="button"
+                    aria-label="调整预览窗口高度"
+                    title="拖动调整高度"
+                    @pointerdown.prevent="
+                      startPreviewResize($event, 'height')
+                    "
+                    @pointermove="movePreviewResize"
+                    @pointerup="finishPreviewResize"
+                    @pointercancel="finishPreviewResize"
+                    @keydown="
+                      nudgePreviewResize($event, 'height')
+                    "
+                  ></button>
+                  <button
+                    class="preview-resize-handle preview-resize-handle--corner"
+                    type="button"
+                    aria-label="调整预览窗口宽高"
+                    title="拖动调整宽高"
+                    @pointerdown.prevent="
+                      startPreviewResize($event, 'both')
+                    "
+                    @pointermove="movePreviewResize"
+                    @pointerup="finishPreviewResize"
+                    @pointercancel="finishPreviewResize"
+                    @keydown="
+                      nudgePreviewResize($event, 'both')
+                    "
+                  ></button>
+                </div>
+              </section>
             </div>
-            <article v-if="viewMode !== 'schema'" class="page-frame">
-              <div class="frame-meta">
-                <span>{{ viewMode === "run" ? "运行预览" : "页面画布" }}</span>
-                <span>
-                  {{
-                    viewMode === "run"
-                      ? "交互已启用"
-                      : "拖拽编辑已启用"
-                  }}
-                </span>
-              </div>
-              <div class="canvas-page">
-                <PageRenderer
-                  :nodes="[page.root]"
-                  :selected-id="selectedId"
-                  :dragging-node-id="
-                    dragging?.type === 'node' ? dragging.nodeId : undefined
-                  "
-                  :drop-target="dropTarget"
-                  :runtime="pageRuntime"
-                  :interactive="viewMode === 'run'"
-                  :editable="viewMode === 'edit'"
-                  @select="selectNode"
-                  @drag-start="handleNodeDragStart"
-                  @drag-over="handleNodeDragOver"
-                  @drop="handleNodeDrop"
-                  @drag-end="clearDrag"
-                  @context-menu="openContextMenu"
-                  @runtime-event="handleRuntimeEvent"
-                />
-              </div>
-            </article>
 
             <article v-else class="schema-panel">
               <div class="schema-panel__bar">
@@ -1513,150 +1776,312 @@ watch(page, scheduleCloudSave, { deep: true });
           </div>
         </div>
 
+        <Transition name="runtime-console">
+          <section
+            v-if="runtimeConsoleOpen"
+            class="runtime-console"
+            aria-label="执行日志"
+          >
+            <header>
+              <div>
+                <strong>执行日志</strong>
+                <span>{{ logs.length }} 条</span>
+              </div>
+              <button
+                type="button"
+                aria-label="收起执行日志"
+                @click="runtimeConsoleOpen = false"
+              >
+                收起
+              </button>
+            </header>
+            <ol v-if="logs.length" class="runtime-log">
+              <li
+                v-for="entry in logs.slice(0, 20)"
+                :key="entry.id"
+                :class="`runtime-log__item--${entry.level}`"
+              >
+                <time :datetime="entry.time">
+                  {{ formatLogTime(entry.time) }}
+                </time>
+                <strong>{{ entry.action }}</strong>
+                <p>{{ entry.message }}</p>
+              </li>
+            </ol>
+            <p v-else class="runtime-console__empty">
+              切换到“运行”并操作页面后，这里会显示事件、状态更新和请求结果。
+            </p>
+          </section>
+        </Transition>
+
         <footer class="editor-footer">
           <span><strong>{{ allNodes.length }}</strong> 个节点</span>
           <span><strong>{{ eventCount }}</strong> 个动作</span>
           <span><strong>{{ bindingCount }}</strong> 个数据绑定</span>
           <span><strong>{{ page.target }}</strong> 输出目标</span>
           <span>自动保存（浏览器 + 后端）</span>
+          <button
+            class="runtime-console-toggle"
+            type="button"
+            :aria-expanded="runtimeConsoleOpen"
+            @click="runtimeConsoleOpen = !runtimeConsoleOpen"
+          >
+            运行日志 <strong>{{ logs.length }}</strong>
+          </button>
         </footer>
-
-        <AgentStudio
-          :open="agentOpen"
-          :busy="agentBusy"
-          :result="agentResult"
-          :error="agentError"
-          :notice="agentNotice"
-          :selected-label="selectedAgentLabel"
-          :can-cancel="Boolean(agentRunId)"
-          @toggle="toggleAgent"
-          @run="runAgent"
-          @amend="sendAgentAmendment"
-          @cancel="cancelRunningAgent"
-          @confirm="confirmAgentPatch"
-          @discard="discardAgentPatch"
-        />
       </main>
+    </div>
 
-      <aside class="inspector-panel" aria-label="节点检查器">
-        <div class="inspector-header">
-          <div class="node-breadcrumb">
-            <span
-              v-for="(pathNode, index) in selectedPath"
-              :key="pathNode.id"
-            >
-              {{ getNodeShortName(pathNode) }}
-              <b v-if="index < selectedPath.length - 1" aria-hidden="true">›</b>
-            </span>
-          </div>
+    <Teleport to="body">
+      <Transition name="resource-drawer">
+        <div
+          v-if="resourceLibraryOpen"
+          class="resource-library-backdrop"
+          @click.self="resourceLibraryOpen = false"
+        >
+          <section
+            class="resource-library"
+            role="dialog"
+            aria-modal="true"
+            aria-label="资源管理"
+          >
+            <header class="resource-library__header">
+              <div>
+                <span class="panel-kicker">自动沉淀 · 按需检索</span>
+                <h2>资源管理</h2>
+                <p>
+                  可复用模块由成功任务自动发现；组件、预设与样式变量继续作为
+                  Agent 生成页面时的受控素材。
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭资源管理"
+                @click="resourceLibraryOpen = false"
+              >
+                关闭
+              </button>
+            </header>
 
-          <div class="selected-title">
-            <span class="selected-glyph" aria-hidden="true">
-              {{ iconFor(selectedNode.componentId) }}
-            </span>
-            <div>
-              <span>当前选择</span>
-              <h2>{{ getNodeTypeLabel(selectedNode) }}</h2>
+            <div class="resource-library__toolbar">
+              <div
+                class="asset-tabs"
+                role="tablist"
+                aria-label="组件资源类型"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="assetMode === 'components'"
+                  :class="{ active: assetMode === 'components' }"
+                  @click="assetMode = 'components'"
+                >
+                  组件与预设
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="assetMode === 'modules'"
+                  :class="{ active: assetMode === 'modules' }"
+                  @click="assetMode = 'modules'"
+                >
+                  可复用模块
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="assetMode === 'tokens'"
+                  :class="{ active: assetMode === 'tokens' }"
+                  @click="assetMode = 'tokens'"
+                >
+                  样式变量
+                </button>
+              </div>
+              <span class="panel-count">
+                {{ assetMode === "modules" ? "自动" : assetCount }}
+              </span>
             </div>
-          </div>
 
-          <code class="node-id">{{ selectedNode.id }}</code>
+            <label v-if="assetMode === 'components'" class="search-field">
+              <span class="sr-only">搜索组件或预设</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="11" cy="11" r="6"></circle>
+                <path d="m16 16 4 4"></path>
+              </svg>
+              <input
+                v-model="catalogQuery"
+                type="search"
+                placeholder="搜索组件、预设名称或用途"
+              />
+            </label>
+
+            <div class="catalog-scroll">
+              <template v-if="assetMode === 'components'">
+                <section
+                  v-for="group in catalogGroups"
+                  :key="group.category"
+                  class="catalog-group"
+                >
+                  <div class="group-heading">
+                    <span>{{ group.label }}</span>
+                    <span>{{ group.components.length }}</span>
+                  </div>
+
+                  <section
+                    v-for="component in group.components"
+                    :key="component.id"
+                    class="catalog-component"
+                  >
+                    <article
+                      class="catalog-item"
+                      :class="{
+                        'catalog-item--fixed': component.id === 'layout.page',
+                        'catalog-item--expanded':
+                          expandedComponentId === component.id,
+                      }"
+                      :aria-expanded="expandedComponentId === component.id"
+                      @click="toggleComponentPresets(component.id)"
+                    >
+                      <span class="asset-glyph" aria-hidden="true">
+                        {{ iconFor(component.id) }}
+                      </span>
+                      <span class="asset-copy">
+                        <strong>{{ component.title }}</strong>
+                        <span>{{ component.description }}</span>
+                      </span>
+                      <span class="asset-kind">
+                        {{ presetsForComponent(component.id, false).length }}
+                        预设
+                      </span>
+                      <span class="catalog-item__chevron" aria-hidden="true">
+                        {{ expandedComponentId === component.id ? "−" : "+" }}
+                      </span>
+                    </article>
+
+                    <div
+                      v-if="expandedComponentId === component.id"
+                      class="component-presets"
+                    >
+                      <div class="component-presets__bar">
+                        <span>
+                          该组件的预设 · Agent 生成页面时会参考默认属性与样式
+                        </span>
+                        <button
+                          type="button"
+                          :disabled="
+                            !canCreatePresetForComponent(component.id)
+                          "
+                          :title="
+                            canCreatePresetForComponent(component.id)
+                              ? '使用当前选中实例的属性与样式创建预设'
+                              : '先在画布中选中这个组件的实例'
+                          "
+                          @click.stop="
+                            openCreatePresetForNode(selectedNode.id)
+                          "
+                        >
+                          从当前实例添加
+                        </button>
+                      </div>
+
+                      <article
+                        v-for="preset in presetsForComponent(component.id)"
+                        :key="preset.id"
+                        class="preset-card preset-card--nested"
+                      >
+                        <div class="preset-card__heading">
+                          <span class="asset-glyph" aria-hidden="true">
+                            {{ iconFor(preset.componentId) }}
+                          </span>
+                          <div>
+                            <strong>{{ preset.title }}</strong>
+                            <span>
+                              {{
+                                isBuiltinPreset(preset.id)
+                                  ? isBuiltinPresetModified(preset.id)
+                                    ? "系统默认 · 已修改"
+                                    : "系统默认"
+                                  : "自定义预设"
+                              }}
+                            </span>
+                          </div>
+                        </div>
+                        <p>{{ preset.description }}</p>
+                        <div class="preset-tags">
+                          <span
+                            v-for="tag in preset.tags.slice(0, 3)"
+                            :key="tag"
+                          >
+                            {{ tag }}
+                          </span>
+                        </div>
+                        <div class="preset-card__actions">
+                          <button
+                            type="button"
+                            @click.stop="openEditPreset(preset)"
+                          >
+                            编辑
+                          </button>
+                          <button
+                            v-if="isBuiltinPresetModified(preset.id)"
+                            type="button"
+                            @click.stop="resetPreset(preset)"
+                          >
+                            恢复默认
+                          </button>
+                          <button
+                            v-if="!isBuiltinPreset(preset.id)"
+                            type="button"
+                            @click.stop="deletePreset(preset)"
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </article>
+
+                      <p
+                        v-if="presetsForComponent(component.id).length === 0"
+                        class="catalog-empty catalog-empty--nested"
+                      >
+                        没有匹配的预设，可在画布中选中实例后保存为预设。
+                      </p>
+                    </div>
+                  </section>
+                </section>
+
+                <p v-if="catalogGroups.length === 0" class="catalog-empty">
+                  没有匹配的组件。换一个名称，或清空搜索。
+                </p>
+              </template>
+
+              <DesignTokenPanel
+                v-else-if="assetMode === 'tokens'"
+                @add="addDesignToken"
+                @update="updateDesignToken"
+                @remove="deleteDesignToken"
+              />
+              <ReusableModulePanel
+                v-else
+                @count="reusableModuleCount = $event"
+              />
+            </div>
+
+            <footer class="rail-footer">
+              <span class="stage-tag">Agent</span>
+              <p>
+                {{
+                  assetMode === "components"
+                    ? "组件与预设供 Agent 检索复用，用户可在此维护资源与默认样式。"
+                    : assetMode === "modules"
+                      ? "模块只暴露摘要，确定复用后才读取完整结构与行为。"
+                      : "样式变量（Design Token）用于全局复用样式值，不是 AI Token 用量。"
+                }}
+              </p>
+            </footer>
+          </section>
         </div>
-
-        <section class="inspector-block">
-          <div class="block-heading">
-            <h3>组件属性</h3>
-            <span>{{ selectedProperties.length }} 项</span>
-          </div>
-
-          <div v-if="selectedProperties.length" class="property-list">
-            <PropertyField
-              v-for="property in selectedProperties"
-              :key="property.name"
-              :property="property"
-              :value="propertyValue(property)"
-              @update="updateProperty(property, $event)"
-            />
-          </div>
-          <p v-else class="empty-block">
-            这个组件没有可编辑属性。右键画布节点可以复制、移动或删除。
-          </p>
-        </section>
-
-        <StyleInspector
-          :node="selectedNode"
-          @update-display-name="updateSelectedDisplayName"
-          @update-style="updateSelectedStyle"
-        />
-
-        <section class="inspector-block">
-          <div class="block-heading">
-            <h3>事件与动作</h3>
-            <span>{{ selectedEvents.length }} 个事件</span>
-          </div>
-
-          <BehaviorEditor
-            :events="selectedEvents"
-            :supported-events="selectedManifest?.events ?? []"
-            :scripts="scriptModules"
-            :api-operations="apiOperations"
-            :disabled="viewMode !== 'edit'"
-            @set-event="updateSelectedEvent"
-            @remove-event="removeSelectedEvent"
-          />
-        </section>
-
-        <section class="inspector-block runtime-log-section">
-          <div class="block-heading">
-            <h3>执行日志</h3>
-            <span>{{ logs.length }} 条</span>
-          </div>
-
-          <ol v-if="logs.length" class="runtime-log">
-            <li
-              v-for="entry in logs.slice(0, 12)"
-              :key="entry.id"
-              :class="`runtime-log__item--${entry.level}`"
-            >
-              <time :datetime="entry.time">{{ formatLogTime(entry.time) }}</time>
-              <strong>{{ entry.action }}</strong>
-              <p>{{ entry.message }}</p>
-            </li>
-          </ol>
-          <p v-else class="empty-block">
-            切换到“运行”并操作页面后，这里会显示事件、状态更新和请求结果。
-          </p>
-        </section>
-
-        <section class="inspector-stats">
-          <div>
-            <span>页面节点</span>
-            <strong>{{ allNodes.length }}</strong>
-          </div>
-          <div>
-            <span>动作绑定</span>
-            <strong>{{ eventCount }}</strong>
-          </div>
-          <div>
-            <span>契约状态</span>
-            <strong>{{ selectedManifest ? "有效" : "未知" }}</strong>
-          </div>
-        </section>
-      </aside>
-    </div>
-
-    <div
-      v-if="resizeHandlePosition && !resizing"
-      class="node-resize-handle"
-      :style="{
-        left: `${resizeHandlePosition.left}px`,
-        top: `${resizeHandlePosition.top}px`,
-      }"
-      title="拖动调整组件尺寸"
-      @pointerdown="startResize"
-    >
-      <span></span>
-    </div>
+      </Transition>
+    </Teleport>
 
     <PresetEditorModal
       v-if="presetModal"
@@ -1695,7 +2120,7 @@ watch(page, scheduleCloudSave, { deep: true });
       :can-duplicate="contextNode.id !== page.root.id"
       :can-create-preset="contextNode.id !== page.root.id"
       :can-delete="contextNode.id !== page.root.id"
-      @edit="runCurrentContextAction(selectNode)"
+      @modify="modifyContextNodeWithAgent(contextMenu.nodeId)"
       @create-preset="runCurrentContextAction(openCreatePresetForNode)"
       @move-up="runCurrentContextAction((nodeId) => moveExistingSibling(nodeId, -1))"
       @move-down="runCurrentContextAction((nodeId) => moveExistingSibling(nodeId, 1))"

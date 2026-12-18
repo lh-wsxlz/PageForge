@@ -217,3 +217,97 @@ def test_agent_compression_only_removes_unpinned_agent_task_summaries() -> None:
         item.kind == "compressed"
         for item in service.list(project_id)
     )
+
+
+def test_context_memories_always_include_feedback_preferences() -> None:
+    service = MemoryService(database)
+    project_id = "project_feedback_context"
+    preferred = service.record_feedback_preference(
+        project_id,
+        tags=["roundness", "color"],
+        comment="圆角过多，颜色太杂，后续设计保持克制。",
+    )
+    service.remember(
+        project_id,
+        "task_summary",
+        "无关任务总结",
+        source="agent",
+    )
+
+    context = service.context_memories(
+        project_id,
+        "生成一个全新的订单查询页面",
+    )
+
+    assert context[0].id == preferred.id
+    assert context[0].source == "feedback"
+    assert "圆角过多" in context[0].content
+
+
+def test_agent_feedback_endpoint_saves_reusable_preference() -> None:
+    run_id = "run_feedback_test"
+    workspace_repository.save_run(
+        run_id=run_id,
+        page_id="page_welcome",
+        instruction="生成登录页面",
+        status="applied",
+        request={},
+    )
+    client = TestClient(app)
+    response = client.post(
+        "/api/agent/feedback",
+        json={
+            "runId": run_id,
+            "tags": ["roundness", "color"],
+            "comment": "圆角太多，颜色太杂",
+            "remember": True,
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["saved"] is True
+    assert body["memory"]["kind"] == "preference"
+    assert "圆角" in body["memory"]["content"]
+    assert "配色" in body["memory"]["content"]
+
+    saved = client.get(
+        "/api/memory",
+        params={"source": "feedback", "kind": "preference"},
+    )
+    assert saved.status_code == 200
+    assert any(
+        item["id"] == body["memory"]["id"]
+        for item in saved.json()
+    )
+
+
+def test_agent_feedback_can_be_audited_without_long_term_memory() -> None:
+    run_id = "run_feedback_audit_only"
+    workspace_repository.save_run(
+        run_id=run_id,
+        page_id="page_welcome",
+        instruction="生成登录页面",
+        status="applied",
+        request={},
+    )
+    client = TestClient(app)
+    response = client.post(
+        "/api/agent/feedback",
+        json={
+            "runId": run_id,
+            "comment": "这次颜色偏多，但只针对本次结果。",
+            "remember": False,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["memory"] is None
+    audit = client.get(f"/api/agent/runs/{run_id}/audit")
+    assert audit.status_code == 200
+    event = next(
+        item
+        for item in audit.json()
+        if item["eventType"] == "user_feedback"
+    )
+    assert event["payload"]["remember"] is False
+    assert "只针对本次" in event["payload"]["feedback"]

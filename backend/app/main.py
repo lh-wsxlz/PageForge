@@ -2,6 +2,7 @@ import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from dotenv import load_dotenv
@@ -15,19 +16,26 @@ from app.agent.evaluation import (
     evaluate_agent_suite,
     load_agent_eval_cases,
 )
-from app.agent.graph import AgentRunService
+from app.agent.graph import AgentRunService, resume_checkpoint_issue
 from app.agent.models import FakeAgentModel
 from app.agent.usage import capture_model_usage, summarize_model_usage
 from app.database import Database
 from app.memory_service import MemoryService
 from app.run_store import create_run_store
 from app.schemas.agent import (
+    AgentConversationCreateRequest,
+    AgentConversationDetail,
+    AgentConversationRenameRequest,
+    AgentConversationSummary,
+    AgentFeedbackRequest,
+    AgentFeedbackResult,
     AgentMemorySummary,
     AgentEvaluationCaseSummary,
     AgentEvaluationReportView,
     AgentInsights,
     AgentRequest,
     AgentRunCheckpoint,
+    AgentRunApplyRequest,
     AgentRunCancelResult,
     AgentRunControlResult,
     AgentRunEvent,
@@ -49,7 +57,10 @@ from app.schemas.changeset import (
 from app.schemas.component import (
     CodePatchRequest,
     CodePatchResult,
+    CodeValidationIssue,
+    CodeValidationResult,
     ComponentDeleteResult,
+    ComponentFilePatch,
     ComponentGenerationRequest,
     CustomComponentDetail,
     CustomComponentManifest,
@@ -82,10 +93,18 @@ from app.schemas.patch import (
     PatchApplyRequest,
     PatchApplyResult,
 )
+from app.schemas.module import (
+    AgentAssetSummary,
+    ReusableModuleAsset,
+    ReusableModuleList,
+    ReusableModuleSaveResult,
+    ReusableModuleUpdateRequest,
+)
 from app.schemas.workspace import (
     ComponentVersionItem,
     DesignTokenAsset,
     DesignTokenSyncRequest,
+    ExportVerificationResult,
     PageRollbackRequest,
     PageSaveRequest,
     PageSaveResult,
@@ -108,9 +127,15 @@ from app.services.changeset import (
     resolve_draft_references,
 )
 from app.services.component_references import collect_component_refs
+from app.services.component_edits import (
+    resolve_component_file_patches,
+)
+from app.services.change_risk import assess_change_risk
 from app.services.live_assets import (
     configure_asset_repository,
+    get_runtime_module,
     get_runtime_preset,
+    runtime_components,
     runtime_asset_catalog,
     search_runtime_presets,
 )
@@ -121,7 +146,9 @@ from app.services.integration_references import (
     collect_page_integration_refs,
 )
 from app.services.export_service import ProjectExportService
+from app.services.export_verifier import ProjectExportVerifier
 from app.services.script_compiler import ScriptCompilerService
+from app.services.reusable_modules import extract_reuse_candidates
 from app.workspace_repository import WorkspaceRepository
 
 
@@ -176,18 +203,19 @@ agent_service = AgentRunService(
             kind=item.kind,
             content=item.content[:400],
         )
-        for item in memory_service.search(
+        for item in memory_service.context_memories(
             DEFAULT_PROJECT_ID,
             instruction,
         )
     ],
     max_run_seconds=_positive_float_env(
         "AGENT_RUN_TIMEOUT_SECONDS",
-        300.0,
+        600.0,
     ),
 )
 run_state_store = create_run_store()
 export_service = ProjectExportService()
+export_verifier = ProjectExportVerifier()
 code_sandbox_service = CodeSandboxService()
 script_compiler_service = ScriptCompilerService()
 
@@ -705,14 +733,135 @@ def custom_component_version(
     )
 
 
+@app.get(
+    "/api/custom-components/{component_id}/versions/{version}/preview"
+)
+def redirect_custom_component_version_preview(
+    component_id: str,
+    version: str,
+    embedded: bool = False,
+    fill: bool = False,
+) -> RedirectResponse:
+    item = workspace_repository.get_component_version(
+        component_id,
+        version,
+    )
+    if item is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Component version not found.",
+        )
+    manifest = CustomComponentManifest.model_validate(item.manifest)
+    files = [
+        ComponentFilePatch.model_validate(file)
+        for file in workspace_repository.component_files(
+            component_id,
+            version,
+        )
+    ]
+    validation = code_sandbox_service.ensure_preview(
+        manifest,
+        files,
+        cache_key=f"{component_id}@{version}",
+    )
+    if not validation.valid or validation.preview_id is None:
+        raise HTTPException(
+            status_code=409,
+            detail="；".join(
+                issue.message for issue in validation.issues
+            )
+            or "自定义组件预览编译失败。",
+        )
+    suffix = "?embedded=1" if embedded else ""
+    if embedded and fill:
+        suffix += "&fill=1"
+    return RedirectResponse(
+        url=(
+            f"/api/custom-components/previews/"
+            f"{validation.preview_id}/{suffix}"
+        )
+    )
+
+
+def _materialize_code_patch(
+    request: CodePatchRequest,
+) -> tuple[list[ComponentFilePatch], list[ValidationIssue]]:
+    if not any(file.edits for file in request.files):
+        return (
+            [file.model_copy(deep=True) for file in request.files],
+            [],
+        )
+    if not request.base_version:
+        return (
+            [],
+            [
+                ValidationIssue(
+                    code="component_edit_requires_base_version",
+                    path="baseVersion",
+                    message=(
+                        "局部代码编辑必须提供已有组件的 baseVersion。"
+                    ),
+                )
+            ],
+        )
+    base_files = {
+        file["path"]: file["content"]
+        for file in workspace_repository.component_files(
+            request.manifest.id,
+            request.base_version,
+        )
+    }
+    if not base_files:
+        return (
+            [],
+            [
+                ValidationIssue(
+                    code="component_edit_base_missing",
+                    path="baseVersion",
+                    message=(
+                        f"找不到组件基版本 "
+                        f"{request.manifest.id}@{request.base_version}。"
+                    ),
+                )
+            ],
+        )
+    return resolve_component_file_patches(
+        request.files,
+        base_files,
+    )
+
+
+def _code_validation_from_issues(
+    issues: list[ValidationIssue],
+) -> CodeValidationResult:
+    return CodeValidationResult(
+        valid=False,
+        compiled=False,
+        issues=[
+            CodeValidationIssue(
+                code=item.code,
+                path=item.path,
+                message=item.message,
+            )
+            for item in issues
+        ],
+    )
+
+
 @app.post(
     "/api/custom-components/validate",
     response_model=CodePatchResult,
 )
 def validate_component_patch(request: CodePatchRequest) -> CodePatchResult:
+    files, issues = _materialize_code_patch(request)
+    if issues:
+        return CodePatchResult(
+            saved=False,
+            validation=_code_validation_from_issues(issues),
+        )
     validation = code_sandbox_service.validate(
         request.manifest,
-        request.files,
+        files,
     )
     return CodePatchResult(saved=False, validation=validation)
 
@@ -743,16 +892,23 @@ def save_component_patch(request: CodePatchRequest) -> CodePatchResult:
             detail="新组件不能指定 baseVersion。",
         )
 
+    files, edit_issues = _materialize_code_patch(request)
+    if edit_issues:
+        return CodePatchResult(
+            saved=False,
+            validation=_code_validation_from_issues(edit_issues),
+        )
+
     validation = code_sandbox_service.validate(
         request.manifest,
-        request.files,
+        files,
     )
     if not validation.valid:
         return CodePatchResult(saved=False, validation=validation)
 
     entry = next(
         file
-        for file in request.files
+        for file in files
         if file.path == request.manifest.entry_file
     )
     saved = workspace_repository.save_component_version(
@@ -767,7 +923,7 @@ def save_component_patch(request: CodePatchRequest) -> CodePatchResult:
         compiled=validation.compiled,
         files=[
             {"path": file.path, "content": file.content}
-            for file in request.files
+            for file in files
         ],
     )
     return CodePatchResult(
@@ -827,7 +983,14 @@ def generate_component_patch(
                 selected.version,
             ),
         )
-    return generate(request.instruction, existing)
+    patch = generate(request.instruction, existing)
+    files, issues = _materialize_code_patch(patch)
+    if issues:
+        raise HTTPException(
+            status_code=422,
+            detail="；".join(item.message for item in issues),
+        )
+    return patch.model_copy(update={"files": files})
 
 
 @app.delete(
@@ -872,15 +1035,26 @@ def component_preview_asset(
     return FileResponse(asset, headers=_preview_headers())
 
 
-@app.post("/api/export")
-def export_project(request: ProjectExportRequest) -> StreamingResponse:
-    validation = validator.validate(request.page)
+def _resolve_export_assets(
+    page: PageDocument,
+) -> tuple[
+    list[DesignTokenAsset],
+    list[
+        tuple[
+            CustomComponentManifest,
+            list[dict[str, str]],
+        ]
+    ],
+    list[ScriptModuleRuntimeView],
+    list[ApiOperationSpec],
+]:
+    validation = validator.validate(page)
     if not validation.valid:
         raise HTTPException(
             status_code=409,
             detail="；".join(issue.message for issue in validation.issues),
         )
-    script_refs, api_refs = collect_page_integration_refs(request.page)
+    script_refs, api_refs = collect_page_integration_refs(page)
     scripts = []
     for script_id, version in sorted(script_refs):
         item = workspace_repository.get_script_module(script_id, version)
@@ -918,7 +1092,7 @@ def export_project(request: ProjectExportRequest) -> StreamingResponse:
         )
     _, _, tokens = workspace_repository.workspace("page_welcome")
     custom_components = []
-    for component_id, version in sorted(collect_component_refs(request.page)):
+    for component_id, version in sorted(collect_component_refs(page)):
         if not component_id.startswith("custom."):
             continue
         item = workspace_repository.get_component_version(
@@ -942,14 +1116,47 @@ def export_project(request: ProjectExportRequest) -> StreamingResponse:
                 ),
             )
         )
+    return (
+        tokens,
+        custom_components,
+        [
+            ScriptModuleRuntimeView.model_validate(item)
+            for item in scripts
+        ],
+        api_operations,
+    )
+
+
+@app.post(
+    "/api/export/verify",
+    response_model=ExportVerificationResult,
+)
+def verify_project_export(
+    request: ProjectExportRequest,
+) -> ExportVerificationResult:
+    tokens, custom_components, scripts, api_operations = (
+        _resolve_export_assets(request.page)
+    )
+    files = export_service.build_files(
+        request.page,
+        tokens,
+        custom_components,
+        script_modules=scripts,
+        api_operations=api_operations,
+    )
+    return export_verifier.verify(files)
+
+
+@app.post("/api/export")
+def export_project(request: ProjectExportRequest) -> StreamingResponse:
+    tokens, custom_components, scripts, api_operations = (
+        _resolve_export_assets(request.page)
+    )
     archive = export_service.build_zip(
         request.page,
         tokens,
         custom_components,
-        script_modules=[
-            ScriptModuleRuntimeView.model_validate(item)
-            for item in scripts
-        ],
+        script_modules=scripts,
         api_operations=api_operations,
     )
     filename = export_service.filename(request.page)
@@ -973,6 +1180,69 @@ def component_preset(preset_id: str) -> dict:
     if preset is None:
         raise HTTPException(status_code=404, detail="Component preset not found.")
     return preset
+
+
+@app.get("/api/reusable-modules", response_model=ReusableModuleList)
+def reusable_modules(
+    include_disabled: bool = Query(False, alias="includeDisabled"),
+) -> ReusableModuleList:
+    return ReusableModuleList(
+        items=workspace_repository.list_reusable_module_summaries(
+            include_disabled=include_disabled,
+        )
+    )
+
+
+@app.get(
+    "/api/reusable-modules/{module_id}",
+    response_model=ReusableModuleAsset,
+)
+def reusable_module(
+    module_id: str,
+    version: str | None = None,
+    include_disabled: bool = Query(False, alias="includeDisabled"),
+) -> ReusableModuleAsset:
+    module = workspace_repository.get_reusable_module(
+        module_id,
+        version,
+        include_disabled=include_disabled,
+    )
+    if module is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Reusable module not found.",
+        )
+    return module
+
+
+@app.patch(
+    "/api/reusable-modules/{module_id}",
+    response_model=ReusableModuleAsset,
+)
+def update_reusable_module(
+    module_id: str,
+    request: ReusableModuleUpdateRequest,
+) -> ReusableModuleAsset:
+    module = workspace_repository.update_reusable_module(
+        module_id,
+        request,
+    )
+    if module is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Reusable module not found.",
+        )
+    return module
+
+
+@app.delete("/api/reusable-modules/{module_id}")
+def delete_reusable_module(module_id: str) -> dict[str, bool]:
+    if not workspace_repository.delete_reusable_module(module_id):
+        raise HTTPException(
+            status_code=404,
+            detail="Reusable module not found.",
+        )
+    return {"deleted": True}
 
 
 @app.get("/api/memory", response_model=list[MemoryView])
@@ -1030,6 +1300,69 @@ def update_memory_item(
 @app.delete("/api/memory/{memory_id}")
 def delete_memory_item(memory_id: int) -> dict[str, bool]:
     return {"deleted": memory_service.delete(memory_id)}
+
+
+@app.post("/api/agent/feedback", response_model=AgentFeedbackResult)
+def submit_agent_feedback(
+    request: AgentFeedbackRequest,
+) -> AgentFeedbackResult:
+    record = workspace_repository.get_run(request.run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    if record["status"] != "applied":
+        raise HTTPException(
+            status_code=409,
+            detail="只有已应用的 Agent 修改可以提交优化反馈。",
+        )
+    comment = request.comment.strip()
+    preference = (request.preference or "").strip()
+    if not comment and not request.tags and not preference:
+        raise HTTPException(
+            status_code=422,
+            detail="请填写反馈内容或至少选择一个反馈标签。",
+        )
+
+    memory = None
+    if request.remember:
+        created = memory_service.record_feedback_preference(
+            DEFAULT_PROJECT_ID,
+            tags=request.tags,
+            comment=comment,
+            preference=preference,
+        )
+        memory = AgentMemorySummary(
+            id=created.id,
+            kind=created.kind,
+            content=created.content,
+        )
+    workspace_repository.append_audit_event(
+        request.run_id,
+        {
+            "event_type": "user_feedback",
+            "status": "completed",
+            "stage": "feedback",
+            "summary": (
+                "已记录用户反馈并更新项目偏好。"
+                if memory
+                else "已记录用户反馈，未写入长期记忆。"
+            ),
+            "payload": {
+                "tags": request.tags,
+                "remember": request.remember,
+                "memoryId": memory.id if memory else None,
+                "feedback": (comment or preference)[:500],
+            },
+        },
+    )
+    return AgentFeedbackResult(
+        saved=True,
+        memory=memory,
+        message=(
+            "已记住该偏好，后续页面设计会自动加载。"
+            if memory
+            else "已记录本次反馈，不会影响后续任务。"
+        ),
+    )
 
 
 @app.post(
@@ -1177,7 +1510,10 @@ def generate_agent_patch(
         alias="Idempotency-Key",
     ),
 ) -> AgentRunResult:
-    run_id, existing = _prepare_agent_run(request, idempotency_key)
+    run_id, existing, request = _prepare_agent_run(
+        request,
+        idempotency_key,
+    )
     if existing is not None:
         return existing
     try:
@@ -1196,7 +1532,11 @@ def generate_agent_patch(
             str(error),
             error_code=getattr(error, "code", "runtime_error"),
         )
-    final = _with_run_id(result, run_id)
+    final = _with_run_id(
+        result,
+        run_id,
+        request.conversation_id,
+    )
     _persist_agent_result(run_id, request, final)
     return final
 
@@ -1221,14 +1561,20 @@ def stream_agent_patch(
         alias="Idempotency-Key",
     ),
 ) -> StreamingResponse:
-    run_id, existing = _prepare_agent_run(request, idempotency_key)
+    run_id, existing, request = _prepare_agent_run(
+        request,
+        idempotency_key,
+    )
     if existing is not None:
         return _replay_stream(run_id, existing)
 
     def events() -> Iterator[str]:
         trace: list[AgentTraceStep] = []
         try:
-            run_payload = {"runId": run_id}
+            run_payload = {
+                "runId": run_id,
+                "conversationId": request.conversation_id,
+            }
             run_state_store.append_event(run_id, "run", run_payload)
             yield _sse("run", run_payload)
             for event, data in agent_service.stream(
@@ -1247,7 +1593,11 @@ def stream_agent_patch(
                     data,
                     AgentRunResult,
                 ):
-                    final = _with_run_id(data, run_id)
+                    final = _with_run_id(
+                        data,
+                        run_id,
+                        request.conversation_id,
+                    )
                     payload = _serialize_result(final)
                     run_state_store.append_event(
                         run_id,
@@ -1285,6 +1635,83 @@ def stream_agent_patch(
     )
 
 
+@app.get(
+    "/api/agent/conversations",
+    response_model=list[AgentConversationSummary],
+)
+def agent_conversations(
+    limit: int = Query(50, ge=1, le=100),
+) -> list[AgentConversationSummary]:
+    return [
+        AgentConversationSummary.model_validate(item)
+        for item in workspace_repository.list_conversations(limit)
+    ]
+
+
+@app.post(
+    "/api/agent/conversations",
+    response_model=AgentConversationSummary,
+)
+def create_agent_conversation(
+    request: AgentConversationCreateRequest,
+) -> AgentConversationSummary:
+    return AgentConversationSummary.model_validate(
+        workspace_repository.create_conversation(
+            page_id=request.page_id,
+            title=request.title,
+        )
+    )
+
+
+@app.get(
+    "/api/agent/conversations/{conversation_id}",
+    response_model=AgentConversationDetail,
+)
+def agent_conversation(
+    conversation_id: str,
+) -> AgentConversationDetail:
+    record = workspace_repository.get_conversation(conversation_id)
+    if record is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Agent conversation not found.",
+        )
+    return AgentConversationDetail.model_validate(record)
+
+
+@app.patch(
+    "/api/agent/conversations/{conversation_id}",
+    response_model=AgentConversationSummary,
+)
+def rename_agent_conversation(
+    conversation_id: str,
+    request: AgentConversationRenameRequest,
+) -> AgentConversationSummary:
+    record = workspace_repository.rename_conversation(
+        conversation_id,
+        request.title,
+    )
+    if record is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Agent conversation not found.",
+        )
+    return AgentConversationSummary.model_validate(record)
+
+
+@app.delete("/api/agent/conversations/{conversation_id}")
+def delete_agent_conversation(
+    conversation_id: str,
+) -> dict[str, bool]:
+    deleted = workspace_repository.delete_conversation(conversation_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail="Agent conversation not found.",
+        )
+    return {"deleted": True}
+
+
 @app.get("/api/agent/runs", response_model=list[AgentRunRecord])
 def agent_runs(limit: int = Query(30, ge=1, le=100)) -> list[AgentRunRecord]:
     return [
@@ -1304,6 +1731,67 @@ def agent_run(run_id: str) -> AgentRunRecord:
         if key != "request"
     }
     return AgentRunRecord.model_validate(public_record)
+
+
+@app.post(
+    (
+        "/api/agent/runs/{run_id}/reuse-candidates/"
+        "{candidate_id}/save"
+    ),
+    response_model=ReusableModuleSaveResult,
+)
+def save_agent_reuse_candidate(
+    run_id: str,
+    candidate_id: str,
+) -> ReusableModuleSaveResult:
+    record = workspace_repository.get_run(run_id)
+    if record is None or not record.get("result"):
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    result = AgentRunResult.model_validate(record["result"])
+    candidate = next(
+        (
+            item
+            for item in result.reuse_candidates
+            if item.candidate_id == candidate_id
+        ),
+        None,
+    )
+    if candidate is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Reuse candidate not found.",
+        )
+    module, created = workspace_repository.save_reusable_module(
+        candidate,
+        source_page_id=record.get("page_id"),
+        source_run_id=run_id,
+    )
+    audit = _audit_hook(run_id)
+    audit(
+        {
+            "event_type": "reusable_module_saved",
+            "status": "completed",
+            "summary": (
+                f"已将“{module.title}”保存为可复用模块。"
+                if created
+                else f"“{module.title}”已在可复用模块中。"
+            ),
+            "payload": {
+                "moduleId": module.id,
+                "version": module.version,
+                "created": created,
+            },
+        }
+    )
+    return ReusableModuleSaveResult(
+        module=module,
+        created=created,
+        message=(
+            f"已保存为可复用模块：{module.title}"
+            if created
+            else f"该模块已存在：{module.title}"
+        ),
+    )
 
 
 @app.get(
@@ -1626,6 +2114,7 @@ def cancel_agent_run(run_id: str) -> AgentRunCancelResult:
         raise HTTPException(status_code=404, detail="Agent run not found.")
     if record["status"] in {
         AgentRunStatus.AWAITING_CONFIRMATION.value,
+        AgentRunStatus.NEEDS_CLARIFICATION.value,
         AgentRunStatus.FAILED.value,
         AgentRunStatus.CANCELLED.value,
         "applied",
@@ -1653,26 +2142,46 @@ def resume_agent_run(run_id: str) -> AgentRunResult:
     record = workspace_repository.get_run(run_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Agent run not found.")
-    if record["result"] and record["status"] in {
+    stored_result = (
+        AgentRunResult.model_validate(record["result"])
+        if record["result"]
+        else None
+    )
+    if stored_result and record["status"] in {
         AgentRunStatus.AWAITING_CONFIRMATION.value,
-        AgentRunStatus.FAILED.value,
+        AgentRunStatus.NEEDS_CLARIFICATION.value,
         "applied",
     }:
-        return AgentRunResult.model_validate(record["result"])
+        return stored_result
+    if (
+        stored_result
+        and record["status"] in {
+            AgentRunStatus.FAILED.value,
+            AgentRunStatus.CANCELLED.value,
+        }
+        and not stored_result.can_resume
+    ):
+        return stored_result
 
-    request = AgentRequest.model_validate(record["request"])
+    checkpoint = _load_agent_resume_checkpoint(run_id, record)
+    request = (
+        checkpoint.request
+        if checkpoint is not None and checkpoint.request is not None
+        else AgentRequest.model_validate(record["request"])
+    )
+    if not workspace_repository.claim_run_resume(
+        run_id,
+        {record["status"]},
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Agent 运行状态已变化，或正在由另一个请求恢复。",
+        )
     run_state_store.clear_cancel(run_id)
     run_state_store.clear_events(run_id)
+    run_state_store.consume_controls(run_id)
     run_state_store.set_state(run_id, "running")
-    workspace_repository.save_run(
-        run_id=run_id,
-        page_id=record["page_id"],
-        instruction=record["instruction"],
-        status="running",
-        request=record["request"],
-        result=None,
-        error=None,
-    )
+    workspace_repository.update_run_message_status(run_id, "running")
     try:
         result = agent_service.run(
             request,
@@ -1681,6 +2190,7 @@ def resume_agent_run(run_id: str) -> AgentRunResult:
             control_provider=_control_provider(run_id),
             interrupt_check=lambda: run_state_store.has_controls(run_id),
             audit_hook=_audit_hook(run_id),
+            resume_checkpoint=checkpoint,
         )
     except Exception as error:
         result = _failed_run_result(
@@ -1689,16 +2199,251 @@ def resume_agent_run(run_id: str) -> AgentRunResult:
             str(error),
             error_code=getattr(error, "code", "runtime_error"),
         )
-    final = _with_run_id(result, run_id)
+    final = _with_run_id(
+        result,
+        run_id,
+        request.conversation_id,
+    )
     _persist_agent_result(run_id, request, final)
     return final
+
+
+@app.post("/api/agent/runs/{run_id}/resume/stream")
+def resume_agent_run_stream(run_id: str) -> StreamingResponse:
+    record = workspace_repository.get_run(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Agent run not found.")
+    if record["status"] not in {
+        AgentRunStatus.FAILED.value,
+        AgentRunStatus.CANCELLED.value,
+    }:
+        raise HTTPException(
+            status_code=409,
+            detail="只有已暂停或已停止的 Agent 运行可以继续。",
+        )
+    stored_result = (
+        AgentRunResult.model_validate(record["result"])
+        if record["result"]
+        else None
+    )
+    if stored_result is None or not stored_result.can_resume:
+        raise HTTPException(
+            status_code=409,
+            detail="该运行没有可继续的检查点，请基于当前页面重新发起。",
+        )
+    checkpoint = _load_agent_resume_checkpoint(run_id, record)
+    assert checkpoint is not None
+    request = checkpoint.request
+    if request is None:
+        raise HTTPException(
+            status_code=409,
+            detail="检查点缺少原始请求，无法继续运行。",
+        )
+    if not workspace_repository.claim_run_resume(
+        run_id,
+        {record["status"]},
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Agent 运行正在由另一个请求恢复，请稍后重试。",
+        )
+
+    run_state_store.clear_cancel(run_id)
+    run_state_store.clear_events(run_id)
+    run_state_store.consume_controls(run_id)
+    run_state_store.set_state(run_id, "running")
+    workspace_repository.update_run_message_status(run_id, "running")
+
+    def events() -> Iterator[str]:
+        trace: list[AgentTraceStep] = []
+        try:
+            run_payload = {
+                "runId": run_id,
+                "conversationId": request.conversation_id,
+                "resumed": True,
+            }
+            run_state_store.append_event(run_id, "run", run_payload)
+            yield _sse("run", run_payload)
+            for event, data in agent_service.stream(
+                request,
+                run_id=run_id,
+                cancel_check=lambda: run_state_store.is_cancelled(run_id),
+                checkpoint_hook=_checkpoint_hook(run_id),
+                control_provider=_control_provider(run_id),
+                interrupt_check=lambda: run_state_store.has_controls(run_id),
+                audit_hook=_audit_hook(run_id),
+                resume_checkpoint=checkpoint,
+            ):
+                if event == "trace" and isinstance(data, AgentTraceStep):
+                    trace.append(data)
+                    payload = _serialize_model(data)
+                elif event == "result" and isinstance(
+                    data,
+                    AgentRunResult,
+                ):
+                    final = _with_run_id(
+                        data,
+                        run_id,
+                        request.conversation_id,
+                    )
+                    payload = _serialize_result(final)
+                    run_state_store.append_event(
+                        run_id,
+                        "result",
+                        payload,
+                    )
+                    _persist_agent_result(run_id, request, final)
+                    yield _sse("result", payload)
+                    return
+                else:
+                    payload = _serialize_model(data)
+
+                run_state_store.append_event(run_id, event, payload)
+                yield _sse(event, payload)
+        except Exception as error:
+            failed = _failed_run_result(
+                request,
+                run_id,
+                str(error),
+                trace,
+                error_code=getattr(error, "code", "runtime_error"),
+            )
+            payload = _serialize_result(failed)
+            run_state_store.append_event(run_id, "result", payload)
+            _persist_agent_result(run_id, request, failed)
+            yield _sse("result", payload)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _load_agent_resume_checkpoint(
+    run_id: str,
+    record: dict[str, Any],
+) -> AgentRunCheckpoint | None:
+    checkpoint = _latest_agent_checkpoint(run_id)
+    if checkpoint is None:
+        if record["status"] in {
+            AgentRunStatus.FAILED.value,
+            AgentRunStatus.CANCELLED.value,
+        }:
+            raise HTTPException(
+                status_code=409,
+                detail="未找到可继续的检查点，请基于当前页面重新发起。",
+            )
+        return None
+    issue = resume_checkpoint_issue(checkpoint)
+    if issue is not None:
+        raise HTTPException(status_code=409, detail=issue)
+    if checkpoint.run_id not in {None, run_id}:
+        raise HTTPException(
+            status_code=409,
+            detail="检查点不属于当前运行。",
+        )
+    page_id = record.get("page_id")
+    if page_id:
+        current_page = workspace_repository.get_page(page_id)
+        if (
+            current_page is None
+            or page_revision(current_page) != checkpoint.base_revision
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "画布已在本次运行中断后发生变化，"
+                    "不能继续旧检查点；请基于当前页面重新发起。"
+                ),
+            )
+    return checkpoint
+
+
+def _collect_used_assets(
+    patches: list[Any],
+    page: PageDocument,
+    diff: Any,
+) -> tuple[list[AgentAssetSummary], list[tuple[str, str]]]:
+    used: dict[tuple[str, str, str | None], AgentAssetSummary] = {}
+    module_versions: list[tuple[str, str]] = []
+    for patch in patches:
+        for operation in patch.operations:
+            if getattr(operation, "op", "") != "insertModule":
+                continue
+            module = get_runtime_module(
+                operation.module_id,
+                operation.module_version,
+            )
+            if module is not None:
+                key = ("module", module.id, module.version)
+                used[key] = AgentAssetSummary(
+                    id=module.id,
+                    kind="module",
+                    title=module.title,
+                    description=module.description,
+                    version=module.version,
+                )
+                module_versions.append((module.id, module.version))
+
+    nodes: dict[str, Any] = {}
+
+    def visit(node: Any) -> None:
+        nodes[node.id] = node
+        for child in node.children:
+            visit(child)
+
+    visit(page.root)
+    added_ids = {item.id for item in diff.added_nodes}
+    components = runtime_components()
+    for node_id in sorted(added_ids):
+        node = nodes.get(node_id)
+        if node is None:
+            continue
+        if node.preset_id:
+            preset = get_runtime_preset(node.preset_id)
+            if preset:
+                key = ("preset", node.preset_id, preset.get("version"))
+                used[key] = AgentAssetSummary(
+                    id=node.preset_id,
+                    kind="preset",
+                    title=str(preset.get("title") or node.preset_id),
+                    description=str(preset.get("description") or ""),
+                    version=preset.get("version"),
+                )
+        if node.component_id.startswith("custom."):
+            component = components.get(node.component_id)
+            if component:
+                key = (
+                    "component",
+                    node.component_id,
+                    component.get("version"),
+                )
+                used[key] = AgentAssetSummary(
+                    id=node.component_id,
+                    kind="component",
+                    title=str(
+                        component.get("title") or node.component_id
+                    ),
+                    description=str(
+                        component.get("description") or ""
+                    ),
+                    version=component.get("version"),
+                )
+    return list(used.values()), module_versions
 
 
 @app.post(
     "/api/agent/runs/{run_id}/apply",
     response_model=ChangeSetApplyResult,
 )
-def apply_agent_run(run_id: str) -> ChangeSetApplyResult:
+def apply_agent_run(
+    run_id: str,
+    confirmation: AgentRunApplyRequest | None = None,
+) -> ChangeSetApplyResult:
     audit = _audit_hook(run_id)
     record = workspace_repository.get_run(run_id)
     if record is None:
@@ -1795,6 +2540,48 @@ def apply_agent_run(run_id: str) -> ChangeSetApplyResult:
             status_code=409,
             detail="最终检查点不属于当前页面，已拒绝应用。",
         )
+    change_risk = assess_change_risk(
+        request.page,
+        page,
+        patch_applier.diff(request.page, page),
+        patches,
+    )
+    confirmed_high_risk = bool(
+        confirmation and confirmation.confirm_high_risk
+    )
+    if change_risk.requires_confirmation and not confirmed_high_risk:
+        audit(
+            {
+                "event_type": "apply_confirmation_required",
+                "status": "blocked",
+                "summary": "该 ChangeSet 包含高风险页面修改，等待二次确认。",
+                "payload": {
+                    "reasons": change_risk.reasons,
+                    "removedNodes": change_risk.removed_node_count,
+                    "existingNodes": change_risk.existing_node_count,
+                },
+            }
+        )
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "该修改包含高风险操作，需要明确确认后才能应用："
+                + "；".join(change_risk.reasons)
+            ),
+        )
+    if change_risk.requires_confirmation and confirmed_high_risk:
+        audit(
+            {
+                "event_type": "apply_high_risk_confirmed",
+                "status": "completed",
+                "summary": "用户已二次确认高风险页面修改。",
+                "payload": {
+                    "reasons": change_risk.reasons,
+                    "removedNodes": change_risk.removed_node_count,
+                    "existingNodes": change_risk.existing_node_count,
+                },
+            }
+        )
     if resource_drafts and checkpoint_page is None:
         raise HTTPException(
             status_code=409,
@@ -1827,7 +2614,11 @@ def apply_agent_run(run_id: str) -> ChangeSetApplyResult:
         )
     prepared_resources = [
         PreparedChangeSetResource(
-            draft=draft,
+            draft=(
+                compiled[draft.key].draft
+                if draft.key in compiled
+                else draft
+            ),
             compiled_source=(
                 compiled[draft.key].compiled_source
                 if draft.key in compiled
@@ -1923,10 +2714,46 @@ def apply_agent_run(run_id: str) -> ChangeSetApplyResult:
 
     final_page = transaction.page
     final_diff = patch_applier.diff(request.page, final_page)
+    used_assets, module_versions = _collect_used_assets(
+        patches,
+        final_page,
+        final_diff,
+    )
+    reuse_candidates = extract_reuse_candidates(
+        request.page,
+        final_page,
+        final_diff,
+        request.instruction,
+    )
+    if reuse_candidates or used_assets:
+        workspace_repository.update_run_apply_artifacts(
+            run_id,
+            reuse_candidates=[
+                candidate.model_dump(
+                    mode="json",
+                    by_alias=True,
+                    exclude_none=True,
+                )
+                for candidate in reuse_candidates
+            ],
+            used_assets=[
+                item.model_dump(
+                    mode="json",
+                    by_alias=True,
+                    exclude_none=True,
+                )
+                for item in used_assets
+            ],
+        )
+    workspace_repository.increment_module_usage(module_versions)
     memory_service.record_agent_result(
         DEFAULT_PROJECT_ID,
         request.instruction,
         result,
+    )
+    workspace_repository.update_run_message_status(
+        run_id,
+        "applied",
     )
     audit(
         {
@@ -1948,26 +2775,46 @@ def apply_agent_run(run_id: str) -> ChangeSetApplyResult:
         diff=final_diff,
         id_mappings=id_mappings,
         resource_versions=transaction.resource_versions,
+        used_assets=used_assets,
+        reuse_candidates=reuse_candidates,
     )
 
 
 def _prepare_agent_run(
     request: AgentRequest,
     idempotency_key: str | None,
-) -> tuple[str, AgentRunResult | None]:
+) -> tuple[str, AgentRunResult | None, AgentRequest]:
     normalized_key = (idempotency_key or "").strip() or None
     if normalized_key:
         existing_id = run_state_store.get_idempotency(normalized_key)
         if existing_id:
             record = workspace_repository.get_run(existing_id)
             if record and record["result"]:
-                return existing_id, AgentRunResult.model_validate(
-                    record["result"]
+                return (
+                    existing_id,
+                    AgentRunResult.model_validate(record["result"]),
+                    request,
                 )
             raise HTTPException(
                 status_code=409,
                 detail="该幂等请求仍在运行。",
             )
+
+    conversation_id = request.conversation_id
+    if conversation_id:
+        if workspace_repository.get_conversation(conversation_id) is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Agent conversation not found.",
+            )
+    else:
+        conversation = workspace_repository.create_conversation(
+            page_id=request.page.id,
+        )
+        conversation_id = conversation["id"]
+        request = request.model_copy(
+            update={"conversation_id": conversation_id}
+        )
 
     run_id = f"run_{uuid4().hex}"
     if normalized_key:
@@ -1975,7 +2822,11 @@ def _prepare_agent_run(
         if owner != run_id:
             record = workspace_repository.get_run(owner)
             if record and record["result"]:
-                return owner, AgentRunResult.model_validate(record["result"])
+                return (
+                    owner,
+                    AgentRunResult.model_validate(record["result"]),
+                    request,
+                )
             raise HTTPException(
                 status_code=409,
                 detail="该幂等请求仍在运行。",
@@ -1990,7 +2841,19 @@ def _prepare_agent_run(
         status="running",
         request=request_payload,
     )
-    return run_id, None
+    if conversation_id:
+        workspace_repository.set_conversation_title_if_default(
+            conversation_id,
+            request.instruction,
+        )
+        workspace_repository.append_conversation_message(
+            conversation_id,
+            role="user",
+            content=request.instruction,
+            run_id=run_id,
+            status="running",
+        )
+    return run_id, None, request
 
 
 def _persist_agent_result(
@@ -2011,6 +2874,14 @@ def _persist_agent_result(
         result=payload,
         error=result.error,
     )
+    if request.conversation_id:
+        workspace_repository.append_conversation_message(
+            request.conversation_id,
+            role="assistant",
+            content=_conversation_assistant_message(result),
+            run_id=run_id,
+            status=final_status,
+        )
 
 
 def _checkpoint_hook(run_id: str):
@@ -2058,8 +2929,44 @@ def _control_provider(run_id: str):
 def _with_run_id(
     result: AgentRunResult,
     run_id: str,
+    conversation_id: str | None = None,
 ) -> AgentRunResult:
-    return result.model_copy(update={"run_id": run_id})
+    return result.model_copy(
+        update={
+            "run_id": run_id,
+            "conversation_id": conversation_id
+            or result.conversation_id,
+        }
+    )
+
+
+def _conversation_assistant_message(result: AgentRunResult) -> str:
+    if (
+        result.status == AgentRunStatus.NEEDS_CLARIFICATION
+        and result.plan
+        and result.plan.clarification
+    ):
+        clarification = result.plan.clarification
+        assumptions = "；".join(clarification.assumptions)
+        suffix = f" 默认假设：{assumptions}" if assumptions else ""
+        return f"{clarification.question}{suffix}"
+    if result.status == AgentRunStatus.AWAITING_CONFIRMATION:
+        return (
+            result.plan.summary
+            if result.plan and result.plan.summary
+            else (
+                result.change_set.summary
+                if result.change_set and result.change_set.summary
+                else (
+                    result.patch.summary
+                    if result.patch and result.patch.summary
+                    else "已生成待确认的页面修改。"
+                )
+            )
+        )
+    if result.status == AgentRunStatus.CANCELLED:
+        return result.error or "Agent 运行已暂停，可从检查点继续。"
+    return result.error or "Agent 运行失败，没有生成可应用的修改。"
 
 
 def _failed_run_result(
@@ -2141,6 +3048,8 @@ def _preview_headers() -> dict[str, str]:
     return {
         "Content-Security-Policy": PREVIEW_CSP,
         "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+        "Cross-Origin-Resource-Policy": "cross-origin",
     }
 
 

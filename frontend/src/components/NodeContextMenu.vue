@@ -13,7 +13,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  edit: [];
+  modify: [];
   createPreset: [];
   moveUp: [];
   moveDown: [];
@@ -39,8 +39,13 @@ onMounted(() => {
       @contextmenu.prevent
     >
       <div class="node-context-menu__title">{{ nodeTitle }}</div>
-      <button ref="firstButton" type="button" role="menuitem" @click="emit('edit')">
-        编辑属性
+      <button
+        ref="firstButton"
+        type="button"
+        role="menuitem"
+        @click="emit('modify')"
+      >
+        让 Agent 修改
       </button>
       <button
         type="button"

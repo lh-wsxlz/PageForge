@@ -36,3 +36,16 @@ export interface PageVersionList {
   pageId: string;
   items: PageVersionItem[];
 }
+
+export interface ExportCheck {
+  code: string;
+  status: "passed" | "failed" | "skipped";
+  message: string;
+}
+
+export interface ExportVerificationResult {
+  valid: boolean;
+  buildChecked: boolean;
+  durationMs: number;
+  checks: ExportCheck[];
+}

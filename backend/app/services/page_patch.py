@@ -9,9 +9,12 @@ from app.schemas.page import (
     StructuredStyle,
     ValidationIssue,
 )
+from app.schemas.module import ReusableModuleAsset
 from app.schemas.patch import (
     ChangedNode,
     ClearPageBehaviorsOperation,
+    ClearPageContentOperation,
+    InsertModuleOperation,
     InsertNodeOperation,
     MoveNodeOperation,
     MovedNodeChange,
@@ -38,6 +41,7 @@ from app.services.live_assets import (
 )
 from app.services.page_revision import page_revision
 from app.services.page_validator import PageValidator
+from app.services.reusable_modules import expand_module_definition
 
 
 class PatchOperationError(Exception):
@@ -125,7 +129,7 @@ class PagePatchApplier:
                     aliases,
                     id_mappings,
                     f"operations[{index}]",
-                    manifests,
+                    assets,
                 )
         except PatchOperationError as error:
             return self._failed(previous_revision, issue=error.issue)
@@ -162,8 +166,9 @@ class PagePatchApplier:
         aliases: dict[str, str],
         id_mappings: dict[str, str],
         path: str,
-        manifests: dict[str, dict[str, Any]],
+        assets: RuntimeAssetCatalog,
     ) -> None:
+        manifests = assets.components
         if isinstance(operation, InsertNodeOperation):
             self._insert_node(
                 page,
@@ -172,6 +177,15 @@ class PagePatchApplier:
                 id_mappings,
                 path,
                 manifests,
+            )
+        elif isinstance(operation, InsertModuleOperation):
+            self._insert_module(
+                page,
+                operation,
+                aliases,
+                id_mappings,
+                path,
+                assets,
             )
         elif isinstance(operation, RemoveNodeOperation):
             node_id = self._resolve(operation.node_id, aliases)
@@ -183,6 +197,11 @@ class PagePatchApplier:
             assert location is not None and location[1] is not None
             self._remove_node_behaviors(page, location[0])
             del location[1].children[location[2]]
+        elif isinstance(operation, ClearPageContentOperation):
+            page.root.children.clear()
+            page.state.clear()
+            page.behaviors.bindings.clear()
+            page.behaviors.events.clear()
         elif isinstance(operation, MoveNodeOperation):
             self._move_node(page, operation, aliases, path, manifests)
         elif isinstance(operation, UpdateNodePropsOperation):
@@ -314,6 +333,100 @@ class PagePatchApplier:
             parent.children.insert(index, node)
         aliases[temp_key] = node.id
         id_mappings[operation.temp_id] = node.id
+
+    def _insert_module(
+        self,
+        page: PageDocument,
+        operation: InsertModuleOperation,
+        aliases: dict[str, str],
+        id_mappings: dict[str, str],
+        path: str,
+        assets: RuntimeAssetCatalog,
+    ) -> None:
+        temp_key = self._alias_key(operation.temp_id)
+        if temp_key in aliases or _location(page.root, temp_key):
+            self._error("duplicate_temp_id", f"{path}.tempId")
+
+        module_data = assets.modules.get(
+            (operation.module_id, operation.module_version)
+        )
+        if module_data is None:
+            self._error(
+                "unknown_module",
+                f"{path}.moduleId",
+                (
+                    "Reusable module is not available at the requested "
+                    f"exact version: {operation.module_id}@"
+                    f"{operation.module_version}."
+                ),
+            )
+        assert module_data is not None
+        module = ReusableModuleAsset.model_validate(module_data)
+        if not module.enabled:
+            self._error(
+                "module_disabled",
+                f"{path}.moduleId",
+                "Reusable module is disabled.",
+            )
+        if module.root.component_id == "layout.page":
+            self._error(
+                "root_component_not_insertable",
+                f"{path}.moduleId",
+            )
+
+        target_id = self._resolve(operation.target_id, aliases)
+        target = self._node(
+            page,
+            target_id,
+            aliases,
+            f"{path}.targetId",
+        )
+        if operation.position == "inside":
+            manifest = assets.components.get(target.component_id)
+            if manifest is None or not manifest["acceptsChildren"]:
+                self._error(
+                    "target_does_not_accept_children",
+                    f"{path}.targetId",
+                )
+        else:
+            location = _location(page.root, target_id)
+            if location is None or location[1] is None:
+                self._error("invalid_insert_target", f"{path}.targetId")
+
+        for node, _, _ in _walk(module.root):
+            if (
+                node.component_id,
+                node.component_version,
+            ) not in assets.component_versions:
+                self._error(
+                    "unknown_component",
+                    f"{path}.moduleId",
+                    (
+                        "Reusable module references an unavailable "
+                        f"component version: {node.component_id}@"
+                        f"{node.component_version}."
+                    ),
+                )
+
+        expanded, behaviors = expand_module_definition(module, page)
+        target_location = _location(page.root, target_id)
+        assert target_location is not None
+        if operation.position == "inside":
+            target.children.append(expanded)
+        else:
+            parent = target_location[1]
+            assert parent is not None
+            insert_index = (
+                target_location[2]
+                if operation.position == "before"
+                else target_location[2] + 1
+            )
+            parent.children.insert(insert_index, expanded)
+
+        page.behaviors.bindings.update(behaviors.bindings)
+        page.behaviors.events.update(behaviors.events)
+        aliases[temp_key] = expanded.id
+        id_mappings[operation.temp_id] = expanded.id
 
     def _move_node(
         self,

@@ -1,4 +1,5 @@
 import type { PageDocument } from "@/types/page";
+import type { ReusableModuleCandidate } from "@/types/module";
 
 export interface ValidationIssue {
   code: string;
@@ -58,6 +59,13 @@ export interface AgentPlan {
   assumptions: string[];
   tasks: AgentTaskSpec[];
   finalAcceptanceCriteria: string[];
+  clarification?: AgentClarification | null;
+}
+
+export interface AgentClarification {
+  question: string;
+  assumptions: string[];
+  allowDefaultPlan: boolean;
 }
 
 export interface AgentTaskSpec {
@@ -145,6 +153,7 @@ export interface AgentAssetSummary {
   kind: string;
   title: string;
   description: string;
+  version?: string | null;
 }
 
 export interface ChangeSetResourceDraft {
@@ -190,10 +199,24 @@ export interface AgentChangeSetPreview {
   issues: ValidationIssue[];
 }
 
+export interface AgentChangeRisk {
+  level: "low" | "high";
+  requiresConfirmation: boolean;
+  reasons: string[];
+  existingNodeCount: number;
+  removedNodeCount: number;
+  addedNodeCount: number;
+}
+
 export interface AgentRunResult {
-  status: "awaiting_confirmation" | "failed" | "cancelled";
+  status:
+    | "awaiting_confirmation"
+    | "needs_clarification"
+    | "failed"
+    | "cancelled";
   baseRevision: string;
   runId?: string;
+  conversationId?: string;
   plan?: AgentPlan;
   patch?: PagePatch;
   patches: PagePatch[];
@@ -211,17 +234,92 @@ export interface AgentRunResult {
   reviews: AgentTaskReview[];
   trace: AgentTraceStep[];
   assets: AgentAssetSummary[];
+  usedAssets?: AgentAssetSummary[];
+  reuseCandidates?: ReusableModuleCandidate[];
   idMappings: Record<string, string>;
   error?: string;
   errorCode?: string;
+  canResume?: boolean;
+  changeRisk?: AgentChangeRisk;
   durationMs?: number;
 }
 
+export type AgentFeedbackTag =
+  | "roundness"
+  | "color"
+  | "layout"
+  | "typography"
+  | "interaction"
+  | "code"
+  | "other";
+
+export interface AgentFeedbackInput {
+  runId: string;
+  tags: AgentFeedbackTag[];
+  comment: string;
+  remember: boolean;
+  preference?: string;
+}
+
+export interface AgentFeedbackResult {
+  saved: boolean;
+  memory?: {
+    id: number;
+    kind: string;
+    content: string;
+  } | null;
+  message: string;
+}
+
 export type AgentStreamEvent =
-  | { event: "run"; data: { runId: string } }
+  | {
+      event: "run";
+      data: { runId: string; conversationId?: string | null };
+    }
   | { event: "trace"; data: AgentTraceStep }
   | { event: "result"; data: AgentRunResult }
   | { event: "error"; data: { message: string } };
+
+export interface AgentRunRecord {
+  id: string;
+  pageId?: string | null;
+  instruction: string;
+  status: string;
+  result?: AgentRunResult | null;
+  error?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentConversationMessage {
+  id: number;
+  conversationId: string;
+  role: "user" | "assistant";
+  content: string;
+  status?: string | null;
+  runId?: string | null;
+  createdAt: string;
+  pending?: boolean;
+}
+
+export interface AgentConversationSummary {
+  id: string;
+  pageId?: string | null;
+  title: string;
+  lastMessage: string;
+  messageCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentConversationDetail {
+  id: string;
+  pageId?: string | null;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messages: AgentConversationMessage[];
+}
 
 export interface PatchApplyResult {
   applied: boolean;
@@ -232,6 +330,8 @@ export interface PatchApplyResult {
   diff?: PatchDiff;
   idMappings: Record<string, string>;
   resourceVersions?: Record<string, string>;
+  usedAssets?: AgentAssetSummary[];
+  reuseCandidates?: ReusableModuleCandidate[];
 }
 
 export interface AgentAuditEvent {

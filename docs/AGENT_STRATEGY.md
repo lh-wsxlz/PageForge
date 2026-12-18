@@ -1,6 +1,6 @@
 # PageForge Agent 策略草案
 
-状态：核心策略已确认并落地。M3 页面 Agent、M4 持久化与运行状态、M5 受控组件/CodePatch/导出、M6 记忆与评测已经实现。页面 Agent 已升级为 Planner、Executor、Reviewer 的顺序多角色工作流；M6.5 通过统一 ChangeSet 将页面、组件、脚本和接口草稿作为一次确认与事务应用，并补充运行超时、重试、审计和 Agent 记忆运营界面。并行写页面和基于截图的视觉评审仍保留为可选实验。
+状态：核心策略已确认并落地。M3 页面 Agent、M4 持久化与运行状态、M5 受控组件/CodePatch/导出、M6 记忆与评测已经实现。页面 Agent 已升级为 Planner、Executor、Reviewer 的顺序多角色工作流；M6.5 通过统一 ChangeSet 将页面、组件、脚本和接口草稿作为一次确认与事务应用，并补充运行超时、重试、审计和 Agent 记忆运营界面；M6.6 增加用户反馈驱动的偏好学习、单次任务澄清和导出前固定模板构建验证；M6.7 增加成功任务自动沉淀的可复用模块、轻量资产索引、按需详情读取与确定性 `insertModule`。并行写页面和基于截图的视觉评审仍保留为可选实验。
 
 M5 没有突破 M3 的安全边界。页面修改仍输出领域 `PagePatch`；M6.5 允许同一任务在受控 `resourceDrafts` 中附带最多一个组件、一个脚本和一个接口草稿。草稿在确认前不写数据库，确认时先编译校验，再在同一个数据库事务中整体提交。组件源码仍只能使用白名单文件和 `vue` 依赖，预览继续运行在无同源权限且禁止网络连接的 iframe 中。
 
@@ -182,29 +182,37 @@ START
 每次运行在上下文构建阶段一次性发送以下快照，避免在工具循环中重复探索：
 
 - 当前完整结构化页面，包括节点、属性、样式、绑定和事件。
-- 已安装组件清单、版本、属性、事件和子节点约束。
-- 可用组件预设、Design Token 和结构化样式规则。
+- 已安装组件的轻量索引，包括 ID、版本、名称、描述、属性名、事件名和子节点约束；完整 Manifest 按需读取。
+- 组件预设摘要、可复用页面模块摘要、Design Token 和结构化样式规则。
 - 可用脚本模块和接口操作的精确 ID/版本目录；模型只能引用目录中真实存在的版本。
-- 页面 Revision、选中节点和最多 8 条相关记忆。
+- 页面 Revision、选中节点、最多 6 条活跃用户偏好及其余相关记忆，总计最多 8 条。偏好不依赖关键词命中，避免“圆角过多、颜色太杂”在后续“生成登录页”请求中漏检。
 
 ### 组件与预设检索
 
-正常运行直接向模型提供完整组件、预设和 Token 目录；模型只使用真实 ID、版本和字段，不靠猜测。下列工具保留为按需回退，不要求模型重复读取已经预装的资产：
+正常运行只向模型提供轻量资产索引，避免组件增多后每次调用都重复携带全部 Manifest 和源码。Planner 从索引选择候选，Executor 在真正使用前读取精确契约：
 
 - `search_components`
 - `get_component_manifest`
 - `search_component_presets`
 - `get_component_preset`
+- `search_reusable_modules`
+- `get_reusable_module`
+
+成功应用 Agent 修改后，系统从本次新增子树自动提取最多两个模块候选。候选只有在用户保存后才进入正式资源表；保存模块保留本地节点 ID 映射、结构、样式、绑定和事件。后续任务使用 `insertModule` 精确引用 `moduleId/moduleVersion`，由确定性 Patch 应用器重新生成节点 ID 并重映射行为引用，避免 Agent 重新编写同类页面结构。
 
 ### 任务规划（Planner）
 
 输出 `AgentPlan` 和 1–8 个 `AgentTaskSpec`，不直接修改页面。每个任务包含目标、类型、依赖、目标节点、验收条件和最大尝试次数。没有任务列表的旧版 `AgentPlan` 会被兼容为一个单任务计划。
 
+当 `allowClarification=true` 且关键缺失信息会实质改变页面结果时，Planner 可以返回一个问题、最多 5 条默认假设和空任务列表，Graph 以 `needs_clarification` 结束本次调用。用户补充后，前端把原始需求、问题和回答组合为新的明确请求，并设置 `allowClarification=false`；服务端即使收到澄清字段也会忽略，保证每次任务最多追问一次。
+
 编辑请求应尽量拆成最少的修改任务，不额外生成“记录基线”或“再次验证”任务。同一卡片、表单、弹窗或页面区域及其紧耦合的节点、状态、绑定和事件视为一个任务，不按单个输入框或按钮拆分。若模型仍返回 `read_only` / `verification` 任务，`select_task` 会将其标为 `skipped`，对应检查由确定性 Gate 和 Reviewer 完成。
+
+`artifactKinds` 表示本任务必须新建或更新的资源，不表示任务可以使用哪些资源。若组件目录中已有满足需求的 `custom.*@version`，Planner 应直接复用精确版本并使用 `artifactKinds=["page"]`；只有不存在合适组件或用户要求修改组件时才声明 `component`。这样既避免无意义重写，也避免确定性 Gate 把合理的已发布组件复用误判成缺少草稿。
 
 ### 任务执行（Executor）
 
-Executor 每次只看到一个任务和当前工作副本，优先直接使用已预装的页面与资产快照，通过一个 `PagePatch` 完成同一任务内的节点、状态、绑定和事件。页面读取、资产检索和 Diff 工具仅在信息缺失时作为回退。修改任务必须通过 `submit_task_execution` 提交 `PagePatch`；只读或验证任务不能提交 Patch。执行结果不会直接写 MySQL，也不会直接覆盖工作副本。
+Executor 每次只看到一个任务和当前工作副本，通过一个 `PagePatch` 完成同一任务内的节点、状态、绑定和事件。需要完整组件契约、预设或可复用模块时按需调用工具，不把整个资源库塞入每次提示。修改任务必须通过 `submit_task_execution` 提交 `PagePatch`；只读或验证任务不能提交 Patch。执行结果不会直接写 MySQL，也不会直接覆盖工作副本。
 
 ### 确定性 Gate
 
@@ -219,6 +227,8 @@ Gate 由普通代码执行：
 ### Reviewer
 
 Reviewer 只读查看任务验收条件、候选 Patch、Diff、Gate 结果和此前反馈，输出结构化审查决定。Reviewer 没有写入画布的工具，不能绕过协调器直接提交修改。
+
+Reviewer 的输入不携带资源草稿的完整源码，以控制上下文成本；Gate 已经完成源码白名单、编译和草稿引用校验。Reviewer 会收到草稿文件数、路径长度、入口文件和 `gateVerified` 等元数据，因此不能仅因上下文中没有源码而判定实现缺失。`draft:<key>` 是确认前合法引用，服务端会在事务应用时分配并解析正式版本；只有当任务明确要求复用未修改的发布版本、Executor 却无故改写组件时，才应据此判定版本策略错误。
 
 ### 最终校验与人工确认
 
@@ -245,6 +255,9 @@ Reviewer 只读查看任务验收条件、候选 Patch、Diff、Gate 结果和�
 | `get_style_catalog` | 获取结构化样式 Schema 和设计 Token |
 | `get_design_tokens` | 获取项目 Token 名称、值和 CSS 变量 |
 | `list_custom_components` | 列出用户自定义组件 |
+| `get_custom_component_source` | 按精确版本读取自定义组件文件；Executor 更新已有组件前必须调用 |
+| `search_reusable_modules` | 搜索自动沉淀的页面模块摘要 |
+| `get_reusable_module` | 按精确版本读取可复用模块的结构和行为 |
 | `get_page_summary` | 读取当前工作页面摘要 |
 | `get_node_subtree` | 读取指定节点子树 |
 | `get_page_behaviors` | 读取状态绑定和事件 |
@@ -264,10 +277,14 @@ Reviewer 只读查看任务验收条件、候选 Patch、Diff、Gate 结果和�
 - 当前请求。
 - 当前页面 Revision。
 - 当前选中节点。
-- 当前完整页面、组件清单、预设、Design Token 和样式规则快照。
+- 当前完整页面、轻量资产索引、可复用模块摘要、Design Token 和样式规则。
 - 最近一次已确认的 Agent 修改及按需工具结果。
 
 历史聊天不会全部注入模型；M6 只注入检索后的少量长期记忆。M6.5 中用户和 Agent 共同管理记忆：用户可新增、编辑、删除、筛选和固定；Agent 只在 ChangeSet 应用成功后记录任务经验；Agent 压缩只处理未固定的 Agent 任务经验，并必须先展示预览和 Token 消耗，用户确认后才原子替换。用户手工记忆和固定记忆不会被 Agent 自动压缩或删除。
+
+用户指令与 Agent 结果摘要会持久化为对话记录，支持在界面中查看、切换和删除；当前页面仍然是连续编辑的状态事实源。对话记录不会整段自动注入模型，避免历史消息重复占用上下文。需要影响后续任务的经验只通过受控项目记忆进入模型。
+
+M6.6 增加反馈偏好闭环：只有已应用的运行可以提交纠偏反馈；用户手动确认“记住”后，标签和反馈内容直接保存为 `source=feedback`、`kind=preference` 的高优先级记忆，不调用模型改写，避免 Token 消耗与语义漂移。后续上下文构建优先加载最多 6 条活跃偏好，Executor 按偏好执行，Reviewer 将明确违反偏好的结果退回。当前用户明确指令仅对本次任务覆盖偏好，不静默删除长期记忆；长期偏好继续由用户和 Agent 在记忆管理界面共同维护。
 
 ## 7. 模型接入策略
 
@@ -294,13 +311,21 @@ AgentModel
 
 当前 `ChatModelAdapter` 通过 OpenAI 兼容的 Chat Completions 接口运行，并以不同系统提示和工具白名单实现 Planner、Executor、Reviewer 三个角色：
 
-- Planner 直接使用预装资产与页面生成任务计划，必要时可回退到组件、预设、Token 和样式检索工具，并提交 `submit_plan`。
-- Executor 直接使用预装上下文提交 `submit_task_execution`，页面读取、Diff 和资产检索工具仅作缺失信息回退；不再调用 `validate_page_patch`。
+- Planner 使用轻量资产索引和页面生成任务计划，并可按需检索组件、预设和可复用模块，再提交 `submit_plan`。
+- Executor 按需读取完整 Manifest、Preset 或模块结构，提交 `submit_task_execution`；不再调用 `validate_page_patch`。
 - Reviewer 没有工具，只能提交 `submit_review_decision`。
 
 工具参数和最终结果都会再次经过 Pydantic 与领域校验，每个任务提交后立即进入确定性 Gate。模型服务地址、名称、单次请求超时、总运行超时、工具轮数、单次运行模型调用次数、Token 预算和瞬时错误重试次数均由后端环境变量配置。仅超时、429 和 5xx 等瞬时错误会有限重试，重试同样计入调用和 Token 预算；达到预算或总超时时停止运行并记录明确错误码。
 
+结构化提交未通过 Schema 校验时，修复轮次只保留精简的字段路径、错误类型和提示，不重复发送无效的大段组件源码或 Patch。这可以避免一次错误提交在后续每轮请求中持续放大输入 Token。对于游戏、Canvas、图表和持续动画等普通低代码组件无法可靠表达的交互，若已有合适的已发布组件，Planner 应复用精确版本；只有需要新建或更新时才声明 `component` 资源草稿，由 Executor 在一个自包含 Vue 组件内完成渲染、输入、循环和清理，而不是用表格或静态节点模拟。
+
 ### 每次模型调用的 Token 观测
+
+`HttpChatCompletionClient` 使用 OpenAI 兼容的 `stream: true` 请求并逐块解析 SSE。文本、`reasoning_content` 与 `tool_calls[].function.arguments` 都按增量拼接；读超时作用于相邻数据块之间的等待时间，因此长 Vue 文件或长 Tool Call JSON 只要持续输出，就不会因总生成时长超过 90 秒而失败。优先请求 `stream_options.include_usage`，供应商不接受该字段时自动降级为普通流式请求；若网关忽略 stream 参数并直接返回 JSON，也保持兼容。
+
+更新已有自定义组件时，Executor 先调用 `get_custom_component_source(componentId, version)` 获取完整源码，再优先提交基于 `baseVersion` 的局部 `edits: [{find, replace, replaceAll}]`，不需要回传 `content`。后端从精确旧版本读取原文件，依次应用替换并验证每个 `find` 存在且唯一；编译、安全扫描、版本冲突检查和事务应用仍作用于还原后的完整文件。该机制避免仅凭 Manifest 盲写组件，也避免整份 Vue 文件作为嵌套 JSON 字符串触发单次输出长度上限。
+
+若供应商返回 `finish_reason=length` 或 `max_tokens`，客户端将其记录为 `model_output_truncated` 并立即终止，而不是继续解析截断的 Tool Call JSON。流式参数只按 OpenAI 标准增量直接拼接，不再根据字符串末尾做启发式去重。
 
 `ChatModelAdapter` 在每次调用 Chat Completions 接口后读取响应中的 `usage`，记录一条独立的 `AgentModelCall`；工具循环包含多个模型请求时，每一轮都会单独记录，而不是只记录一次 Agent 角色调用。
 
@@ -375,3 +400,6 @@ AgentModel
 8. 一次 ChangeSet 每种资源最多一个草稿，页面与资源整体确认、整体提交；草稿使用 `draft:<key>`，正式版本由服务端分配。
 9. 引入追加式运行审计，记录模型调用、重试、工具白名单、预算、超时、取消与应用结果，不记录密钥。
 10. 记忆由用户和 Agent 共同维护，但 Agent 无权自动删除用户记忆或固定记忆。
+11. 已应用任务允许用户提交反馈并显式保存为偏好；活跃偏好稳定注入上下文，并由 Reviewer 检查。
+12. 澄清由 Planner 发起、用户回答、服务端强制最多一次；后续运行不允许继续追问。
+13. 导出在下载已验证工程前执行结构校验和固定 Vue 模板构建，不运行任意安装脚本。

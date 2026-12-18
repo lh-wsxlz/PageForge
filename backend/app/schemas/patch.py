@@ -37,9 +37,40 @@ class InsertNodeOperation(ContractModel):
     node: NodeDraft
 
 
+class InsertModuleOperation(ContractModel):
+    op: Literal["insertModule"]
+    target_id: str = Field(min_length=1)
+    position: Literal["before", "inside", "after"]
+    temp_id: str = Field(min_length=1, max_length=80)
+    module_id: str = Field(
+        min_length=1,
+        max_length=120,
+        pattern=r"^module\.[a-z0-9][a-z0-9._-]*$",
+    )
+    module_version: str = Field(
+        min_length=5,
+        max_length=40,
+        pattern=r"^\d+\.\d+\.\d+$",
+    )
+
+
 class RemoveNodeOperation(ContractModel):
+    """Delete one node and its descendants.
+
+    Dangling bindings and event actions are removed automatically.
+    """
+
     op: Literal["removeNode"]
     node_id: str = Field(min_length=1)
+
+
+class ClearPageContentOperation(ContractModel):
+    """Remove all content while keeping the page shell.
+
+    Clears every non-root node, page state value, binding, and event.
+    """
+
+    op: Literal["clearPageContent"]
 
 
 class MoveNodeOperation(ContractModel):
@@ -116,7 +147,9 @@ class SetPageNameOperation(ContractModel):
 
 PatchOperation = Annotated[
     InsertNodeOperation
+    | InsertModuleOperation
     | RemoveNodeOperation
+    | ClearPageContentOperation
     | MoveNodeOperation
     | UpdateNodePropsOperation
     | UpdateNodeStyleOperation

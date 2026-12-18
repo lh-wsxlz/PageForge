@@ -1,9 +1,14 @@
 import type {
   AgentAuditEvent,
   AgentChangeSetPreview,
+  AgentConversationDetail,
+  AgentConversationSummary,
   AgentEvaluationCase,
   AgentEvaluationReport,
+  AgentFeedbackInput,
+  AgentFeedbackResult,
   AgentInsights,
+  AgentRunRecord,
   AgentRunResult,
   AgentStreamEvent,
   AgentTraceStep,
@@ -52,11 +57,15 @@ export function generateAgentPatch(
   page: PageDocument,
   instruction: string,
   selectedNodeId?: string,
+  conversationId?: string,
+  allowClarification = true,
 ): Promise<AgentRunResult> {
   return postJson<AgentRunResult>("/api/agent/generate", {
     page,
     instruction,
     selectedNodeId,
+    conversationId,
+    allowClarification,
   });
 }
 
@@ -120,17 +129,11 @@ async function consumeSse(
   reader.releaseLock();
 }
 
-export async function generateAgentPatchStream(
-  page: PageDocument,
-  instruction: string,
-  selectedNodeId: string | undefined,
+async function consumeAgentResultStream(
+  response: Response,
   onEvent: (event: AgentStreamEvent) => void,
+  fallbackError: string,
 ): Promise<AgentRunResult> {
-  const response = await fetch(`${apiBase}/api/agent/generate/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ page, instruction, selectedNodeId }),
-  });
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as
       | { detail?: unknown }
@@ -138,7 +141,7 @@ export async function generateAgentPatchStream(
     throw new Error(
       typeof body?.detail === "string"
         ? body.detail
-        : `Agent 流请求失败（${response.status}）`,
+        : `${fallbackError}（${response.status}）`,
     );
   }
 
@@ -175,6 +178,108 @@ export async function generateAgentPatchStream(
   return result;
 }
 
+export async function generateAgentPatchStream(
+  page: PageDocument,
+  instruction: string,
+  selectedNodeId: string | undefined,
+  onEvent: (event: AgentStreamEvent) => void,
+  conversationId?: string,
+  allowClarification = true,
+): Promise<AgentRunResult> {
+  const response = await fetch(`${apiBase}/api/agent/generate/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      page,
+      instruction,
+      selectedNodeId,
+      conversationId,
+      ...(allowClarification ? {} : { allowClarification: false }),
+    }),
+  });
+  return consumeAgentResultStream(
+    response,
+    onEvent,
+    "Agent 流请求失败",
+  );
+}
+
+export async function resumeAgentRunStream(
+  runId: string,
+  onEvent: (event: AgentStreamEvent) => void,
+): Promise<AgentRunResult> {
+  const response = await fetch(
+    `${apiBase}/api/agent/runs/${encodeURIComponent(runId)}/resume/stream`,
+    { method: "POST" },
+  );
+  return consumeAgentResultStream(
+    response,
+    onEvent,
+    "继续 Agent 运行失败",
+  );
+}
+
+export async function listAgentConversations(
+  limit = 50,
+): Promise<AgentConversationSummary[]> {
+  return getJson<AgentConversationSummary[]>(
+    `/api/agent/conversations?limit=${limit}`,
+  );
+}
+
+export async function createAgentConversation(
+  pageId?: string,
+): Promise<AgentConversationSummary> {
+  return postJson<AgentConversationSummary>(
+    "/api/agent/conversations",
+    { pageId },
+  );
+}
+
+export async function getAgentConversation(
+  conversationId: string,
+): Promise<AgentConversationDetail> {
+  return getJson<AgentConversationDetail>(
+    `/api/agent/conversations/${encodeURIComponent(conversationId)}`,
+  );
+}
+
+export async function renameAgentConversation(
+  conversationId: string,
+  title: string,
+): Promise<AgentConversationSummary> {
+  const response = await fetch(
+    `${apiBase}/api/agent/conversations/${encodeURIComponent(conversationId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`重命名对话失败（${response.status}）`);
+  }
+  return (await response.json()) as AgentConversationSummary;
+}
+
+export async function deleteAgentConversation(
+  conversationId: string,
+): Promise<void> {
+  const response = await fetch(
+    `${apiBase}/api/agent/conversations/${encodeURIComponent(conversationId)}`,
+    { method: "DELETE" },
+  );
+  if (!response.ok) {
+    throw new Error(`删除对话失败（${response.status}）`);
+  }
+}
+
+export function getAgentRun(runId: string): Promise<AgentRunRecord> {
+  return getJson<AgentRunRecord>(
+    `/api/agent/runs/${encodeURIComponent(runId)}`,
+  );
+}
+
 export async function cancelAgentRun(
   runId: string,
 ): Promise<{ runId: string; status: string }> {
@@ -183,7 +288,7 @@ export async function cancelAgentRun(
     { method: "POST" },
   );
   if (!response.ok) {
-    throw new Error(`取消 Agent 运行失败（${response.status}）`);
+    throw new Error(`暂停 Agent 运行失败（${response.status}）`);
   }
   return (await response.json()) as {
     runId: string;
@@ -211,11 +316,20 @@ export async function signalAgentPageChanged(
   );
 }
 
-export function applyAgentRun(runId: string): Promise<PatchApplyResult> {
+export function applyAgentRun(
+  runId: string,
+  confirmHighRisk = false,
+): Promise<PatchApplyResult> {
   return postJson<PatchApplyResult>(
     `/api/agent/runs/${encodeURIComponent(runId)}/apply`,
-    {},
+    confirmHighRisk ? { confirmHighRisk: true } : {},
   );
+}
+
+export function submitAgentFeedback(
+  input: AgentFeedbackInput,
+): Promise<AgentFeedbackResult> {
+  return postJson<AgentFeedbackResult>("/api/agent/feedback", input);
 }
 
 export function applyPagePatch(

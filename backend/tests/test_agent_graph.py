@@ -3,6 +3,7 @@ import json
 from app.agent.graph import AgentRunService
 from app.agent.models import FakeAgentModel
 from app.schemas.agent import (
+    AgentClarificationRequest,
     AgentMemorySummary,
     AgentPlan,
     AgentReviewDecision,
@@ -62,6 +63,19 @@ class AlwaysInvalidModel(FakeAgentModel):
         return invalid_patch(context)
 
 
+class ClarificationModel(FakeAgentModel):
+    def plan(self, context, cancel_check=None):
+        return AgentPlan(
+            intent="createLoginPage",
+            summary="需要确认登录页的使用场景。",
+            goal=context.instruction,
+            clarification=AgentClarificationRequest(
+                question="这个登录页是普通账户登录还是管理员后台登录？",
+                assumptions=["默认按普通账户登录设计"],
+            ),
+        )
+
+
 def test_fake_graph_renames_page_and_waits_for_confirmation() -> None:
     page = load_page()
     request = AgentRequest(
@@ -93,6 +107,48 @@ def test_fake_graph_renames_page_and_waits_for_confirmation() -> None:
         "select_task",
         "final_validation",
     ]
+
+
+def test_graph_can_pause_once_for_clarification_without_calling_executor() -> None:
+    page = load_page()
+    result = AgentRunService(ClarificationModel()).run(
+        AgentRequest(
+            page=page,
+            instruction="做一个登录页面",
+        )
+    )
+
+    assert result.status == AgentRunStatus.NEEDS_CLARIFICATION
+    assert result.plan is not None
+    assert result.plan.clarification is not None
+    assert "普通账户" in result.plan.clarification.question
+    assert result.patch is None
+    assert [step.node for step in result.trace] == [
+        "normalize_request",
+        "build_context",
+        "retrieve_assets",
+        "plan_tasks",
+        "validate_execution_plan",
+    ]
+    assert "开始执行前需要确认一个问题" in result.trace[-1].message
+
+
+def test_clarification_is_disabled_after_user_answer() -> None:
+    page = load_page()
+    result = AgentRunService(ClarificationModel()).run(
+        AgentRequest(
+            page=page,
+            instruction=(
+                "原始需求：做一个登录页面。"
+                "澄清回答：普通账户登录。请直接执行。"
+            ),
+            allow_clarification=False,
+        )
+    )
+
+    assert result.status == AgentRunStatus.AWAITING_CONFIRMATION
+    assert result.plan is not None
+    assert result.plan.clarification is None
 
 
 def test_fake_graph_adds_button_using_retrieved_component() -> None:

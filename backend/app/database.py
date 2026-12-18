@@ -189,6 +189,61 @@ class DesignTokenRecord(Base):
     )
 
 
+class ReusableModuleRecord(Base):
+    __tablename__ = "reusable_modules"
+    __table_args__ = (
+        UniqueConstraint(
+            "module_id",
+            "version",
+            name="uq_reusable_module_version",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    module_id: Mapped[str] = mapped_column(
+        String(120),
+        nullable=False,
+        index=True,
+    )
+    version: Mapped[str] = mapped_column(String(40), nullable=False)
+    title: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(String(500), nullable=False)
+    category: Mapped[str] = mapped_column(String(40), nullable=False)
+    tags: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    definition: Mapped[dict] = mapped_column(JSON, nullable=False)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        nullable=False,
+    )
+    node_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    estimated_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_page_id: Mapped[str | None] = mapped_column(
+        String(80),
+        nullable=True,
+    )
+    source_run_id: Mapped[str | None] = mapped_column(
+        String(80),
+        nullable=True,
+    )
+    usage_count: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        onupdate=utcnow,
+        nullable=False,
+    )
+
+
 class IntegrationModuleRecord(Base):
     __tablename__ = "integration_module_versions"
     __table_args__ = (
@@ -245,6 +300,58 @@ class AgentRunRecord(Base):
         DateTime,
         default=utcnow,
         onupdate=utcnow,
+        nullable=False,
+    )
+
+
+class AgentConversationRecord(Base):
+    __tablename__ = "agent_conversations"
+
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    page_id: Mapped[str | None] = mapped_column(
+        String(80),
+        nullable=True,
+        index=True,
+    )
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
+        onupdate=utcnow,
+        nullable=False,
+    )
+
+
+class AgentMessageRecord(Base):
+    __tablename__ = "agent_conversation_messages"
+
+    id: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        autoincrement=True,
+    )
+    conversation_id: Mapped[str] = mapped_column(
+        String(80),
+        ForeignKey("agent_conversations.id"),
+        nullable=False,
+        index=True,
+    )
+    run_id: Mapped[str | None] = mapped_column(
+        String(80),
+        nullable=True,
+        index=True,
+    )
+    role: Mapped[str] = mapped_column(String(20), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utcnow,
         nullable=False,
     )
 

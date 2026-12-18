@@ -4,7 +4,7 @@ export type MemoryKind =
   | "task_summary"
   | "compressed";
 
-export type MemorySource = "user" | "agent";
+export type MemorySource = "user" | "agent" | "feedback";
 
 export interface MemoryItem {
   id: number;

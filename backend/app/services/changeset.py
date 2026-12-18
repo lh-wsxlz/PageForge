@@ -16,8 +16,13 @@ from app.schemas.page import (
     ValidationIssue,
 )
 from app.services.code_sandbox import CodeSandboxService
+from app.services.component_edits import (
+    base_file_contents,
+    resolve_component_file_patches,
+)
 from app.services.live_assets import (
     RuntimeAssetCatalog,
+    runtime_component_source,
     runtime_asset_catalog,
 )
 from app.services.script_compiler import ScriptCompilerService
@@ -74,20 +79,75 @@ def compile_resource_drafts(
     for index, draft in enumerate(drafts):
         path = f"resourceDrafts[{index}]"
         if isinstance(draft, ComponentResourceDraft):
+            resolved_draft = draft
+            resolved_files = draft.files
+            if any(file.edits for file in draft.files):
+                if draft.mode != "update" or not draft.base_version:
+                    issues.append(
+                        ValidationIssue(
+                            code="component_edit_requires_base_version",
+                            path=f"{path}.baseVersion",
+                            message=(
+                                "局部代码编辑只能用于带 baseVersion "
+                                "的已有组件更新。"
+                            ),
+                        )
+                    )
+                    continue
+                detail = runtime_component_source(
+                    draft.id,
+                    draft.base_version,
+                )
+                if detail is None:
+                    issues.append(
+                        ValidationIssue(
+                            code="component_edit_base_missing",
+                            path=f"{path}.baseVersion",
+                            message=(
+                                f"找不到组件基版本 "
+                                f"{draft.id}@{draft.base_version}。"
+                            ),
+                        )
+                    )
+                    continue
+                resolved_files, edit_issues = resolve_component_file_patches(
+                    draft.files,
+                    base_file_contents(detail),
+                )
+                if edit_issues:
+                    for item in edit_issues:
+                        issues.append(
+                            ValidationIssue(
+                                code=item.code,
+                                path=f"{path}.{item.path}",
+                                message=item.message,
+                            )
+                        )
+                    continue
+                resolved_draft = draft.model_copy(
+                    update={"files": resolved_files}
+                )
             manifest = draft.manifest_for_version("0.0.0")
-            validation = sandbox_service.validate(manifest, draft.files)
+            validation = sandbox_service.validate(
+                manifest,
+                resolved_files,
+            )
             if not validation.valid:
                 for item in validation.issues:
                     issues.append(
                         ValidationIssue(
-                            code=f"component_{item.code}",
+                            code=(
+                                item.code
+                                if item.code.startswith("component_")
+                                else f"component_{item.code}"
+                            ),
                             path=f"{path}.files.{item.path}",
                             message=item.message,
                         )
                     )
                 continue
             compiled[draft.key] = CompiledResourceDraft(
-                draft=draft,
+                draft=resolved_draft,
                 preview_id=validation.preview_id,
             )
             continue
@@ -157,6 +217,7 @@ def build_overlay_catalog(
         components=components,
         component_versions=component_versions,
         presets=dict(assets.presets),
+        modules=dict(assets.modules),
         script_versions=script_versions,
         api_versions=api_versions,
     )
@@ -278,9 +339,9 @@ def _collect_action_references(
     references: set[tuple[str, str, str]],
 ) -> None:
     for action in actions:
-        action_type = getattr(action, "type", None)
-        params = getattr(action, "params", {})
-        action_type = getattr(action_type, "value", action_type)
+        action_type, params = _action_parts(action)
+        if params is None:
+            continue
         if action_type == "runScript":
             key = _draft_key(params.get("scriptVersion"))
             if key is not None:
@@ -296,84 +357,12 @@ def _collect_action_references(
         if action_type == "sequence":
             nested = params.get("actions")
             if isinstance(nested, list):
-                _collect_action_object_dicts(nested, references)
+                _collect_action_references(nested, references)
         elif action_type == "condition":
             for branch in ("then", "else"):
                 nested = params.get(branch)
                 if isinstance(nested, list):
-                    _collect_action_object_dicts(nested, references)
-
-
-def _collect_action_object_dicts(
-    actions: list[Any],
-    references: set[tuple[str, str, str]],
-) -> None:
-    for raw in actions:
-        if hasattr(raw, "model_dump"):
-            action = raw
-        elif isinstance(raw, dict):
-            action_type = raw.get("type")
-            params = raw.get("params")
-            if not isinstance(params, dict):
-                continue
-            if action_type == "runScript":
-                key = _draft_key(params.get("scriptVersion"))
-                if key is not None:
-                    references.add(
-                        (
-                            "script",
-                            str(params.get("scriptId", "")),
-                            key,
-                        )
-                    )
-            elif action_type == "request":
-                key = _draft_key(params.get("operationVersion"))
-                if key is not None:
-                    references.add(
-                        (
-                            "api",
-                            str(params.get("operationId", "")),
-                            key,
-                        )
-                    )
-            if action_type == "sequence":
-                nested = params.get("actions")
-                if isinstance(nested, list):
-                    _collect_action_object_dicts(nested, references)
-            elif action_type == "condition":
-                for branch in ("then", "else"):
-                    nested = params.get(branch)
-                    if isinstance(nested, list):
-                        _collect_action_object_dicts(
-                            nested,
-                            references,
-                        )
-            continue
-        else:
-            continue
-        params = getattr(action, "params", {})
-        action_type = getattr(action.type, "value", action.type)
-        if action_type == "runScript":
-            key = _draft_key(params.get("scriptVersion"))
-            if key is not None:
-                references.add(
-                    ("script", str(params.get("scriptId", "")), key)
-                )
-        elif action_type == "request":
-            key = _draft_key(params.get("operationVersion"))
-            if key is not None:
-                references.add(
-                    ("api", str(params.get("operationId", "")), key)
-                )
-        if action_type == "sequence":
-            nested = params.get("actions")
-            if isinstance(nested, list):
-                _collect_action_object_dicts(nested, references)
-        elif action_type == "condition":
-            for branch in ("then", "else"):
-                nested = params.get(branch)
-                if isinstance(nested, list):
-                    _collect_action_object_dicts(nested, references)
+                    _collect_action_references(nested, references)
 
 
 def _resolve_action_list(
@@ -384,8 +373,9 @@ def _resolve_action_list(
 ) -> None:
     for index, action in enumerate(actions):
         action_path = f"{path}[{index}]"
-        action_type = getattr(action.type, "value", action.type)
-        params = action.params
+        action_type, params = _action_parts(action)
+        if params is None:
+            continue
         _resolve_version_key(
             params,
             "scriptVersion",
@@ -419,6 +409,24 @@ def _resolve_action_list(
                         f"{action_path}.params.{branch}",
                         issues,
                     )
+
+
+def _action_parts(
+    action: Any,
+) -> tuple[str | None, dict[str, Any] | None]:
+    if isinstance(action, dict):
+        raw_type = action.get("type")
+        params = action.get("params")
+    else:
+        raw_type = getattr(action, "type", None)
+        params = getattr(action, "params", None)
+    if not isinstance(params, dict):
+        return None, None
+    action_type = getattr(raw_type, "value", raw_type)
+    return (
+        str(action_type) if action_type is not None else None,
+        params,
+    )
 
 
 def _resolve_version_key(

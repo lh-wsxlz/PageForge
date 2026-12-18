@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -66,6 +66,19 @@ class PageSaveRequest(ContractModel):
 
 class ProjectExportRequest(ContractModel):
     page: PageDocument
+
+
+class ExportCheck(ContractModel):
+    code: str
+    status: Literal["passed", "failed", "skipped"]
+    message: str
+
+
+class ExportVerificationResult(ContractModel):
+    valid: bool
+    build_checked: bool
+    duration_ms: int = Field(default=0, ge=0)
+    checks: list[ExportCheck] = Field(default_factory=list)
 
 
 class PageSaveResult(ContractModel):

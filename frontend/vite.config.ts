@@ -19,6 +19,7 @@ export default defineConfig({
       ignored: [
         "**/.code-sandbox/**",
         "**/.export-build-*/**",
+        "**/.export-verify-*/**",
       ],
     },
     proxy: {

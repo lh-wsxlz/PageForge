@@ -84,6 +84,20 @@ def test_code_sandbox_compiles_component_and_exposes_isolated_preview() -> None:
         assert result.preview_id is not None
         assert service.preview_index(result.preview_id) is not None
         assert service.preview_asset(result.preview_id, "../package.json") is None
+        cached = service.ensure_preview(
+            manifest,
+            files,
+            "custom.login-card@1.0.0",
+        )
+        again = service.ensure_preview(
+            manifest,
+            files,
+            "custom.login-card@1.0.0",
+        )
+        assert cached.valid is True
+        assert cached.preview_id == again.preview_id
+        assert cached.preview_id is not None
+        assert service.preview_index(cached.preview_id) is not None
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -121,6 +135,13 @@ class FakeSandbox:
             preview_id="pv_" + "a" * 32,
         )
 
+    def ensure_preview(self, manifest, files, cache_key):
+        return CodeValidationResult(
+            valid=True,
+            compiled=True,
+            preview_id="pv_" + "b" * 32,
+        )
+
 
 def test_custom_component_api_manages_versions_and_deletion(monkeypatch) -> None:
     monkeypatch.setattr(
@@ -151,6 +172,19 @@ def test_custom_component_api_manages_versions_and_deletion(monkeypatch) -> None
     created = client.post(
         "/api/custom-components/versions",
         json=payload,
+    )
+    preview = client.get(
+        (
+            f"/api/custom-components/{component_id}/"
+            "versions/1.0.0/preview?embedded=1"
+        ),
+        follow_redirects=False,
+    )
+    assert preview.status_code == 307
+    assert preview.headers["location"] == (
+        "/api/custom-components/previews/pv_"
+        + "b" * 32
+        + "/?embedded=1"
     )
     listed = client.get("/api/custom-components")
     detail = client.get(

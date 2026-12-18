@@ -10,8 +10,6 @@ import type { ActionSpec } from "@/types/page";
 
 import { migratePageDocument } from "./pageMigration";
 import {
-  canInsertNode,
-  canMoveNode,
   duplicateNode,
   findNode,
   findNodeLocation,
@@ -38,16 +36,6 @@ export function hasStoredPage(): boolean {
     localStorage.getItem(PAGE_STORAGE_KEY) !== null
   );
 }
-export type DragPayload =
-  | { type: "catalog"; componentId: string }
-  | { type: "preset"; presetId: string }
-  | { type: "node"; nodeId: string };
-
-export interface DropTarget {
-  nodeId: string;
-  position: DropPosition;
-}
-
 export interface PageSnapshot {
   id: string;
   label: string;
@@ -125,8 +113,6 @@ export function usePageEditor(source: PageDocument) {
   const future = ref<HistoryEntry[]>([]);
   const snapshots = ref<PageSnapshot[]>(loadSnapshots());
   const autosaveStatus = ref<AutosaveStatus>("saved");
-  const dragging = ref<DragPayload | null>(null);
-  const dropTarget = ref<DropTarget | null>(null);
 
   let autosaveTimer: number | undefined;
   let lastPropertyEdit = { key: "", at: 0 };
@@ -320,6 +306,29 @@ export function usePageEditor(source: PageDocument) {
       selectedId.value = parentId ?? page.value.root.id;
     }
     return changed;
+  }
+
+  function clearPageContent(): boolean {
+    const hasContent =
+      page.value.root.children.length > 0 ||
+      Object.keys(page.value.state).length > 0 ||
+      Object.keys(page.value.behaviors.bindings ?? {}).length > 0 ||
+      Object.keys(page.value.behaviors.events).length > 0;
+    if (!hasContent) {
+      return false;
+    }
+
+    const before = clone(page.value);
+    page.value.root.children.splice(0);
+    page.value.state = {};
+    page.value.behaviors.bindings = {};
+    page.value.behaviors.events = {};
+    selectedId.value = page.value.root.id;
+    lastPropertyEdit = { key: "", at: 0 };
+    lastBehaviorEdit = { key: "", at: 0 };
+    pushHistory("清空页面", before);
+    recordSnapshot("清空页面");
+    return true;
   }
 
   function moveExistingSibling(nodeId: string, direction: -1 | 1): boolean {
@@ -538,125 +547,6 @@ export function usePageEditor(source: PageDocument) {
     });
   }
 
-  function canDropAt(targetId: string, position: DropPosition): boolean {
-    const payload = dragging.value;
-    if (!payload) {
-      return false;
-    }
-    if (payload.type === "catalog") {
-      return (
-        payload.componentId !== "layout.page" &&
-        canInsertNode(
-          page.value.root,
-          targetId,
-          position,
-          supportsChildren,
-        )
-      );
-    }
-    if (payload.type === "preset") {
-      const preset = getPresetById(payload.presetId);
-      return (
-        Boolean(preset) &&
-        canInsertNode(
-          page.value.root,
-          targetId,
-          position,
-          supportsChildren,
-        )
-      );
-    }
-    return canMoveNode(
-      page.value.root,
-      payload.nodeId,
-      targetId,
-      position,
-      supportsChildren,
-    );
-  }
-
-  function dropPositionFor(
-    event: DragEvent,
-    targetId: string,
-  ): DropPosition {
-    const target = findNode(page.value.root, targetId);
-    if (!target || target.id === page.value.root.id) {
-      return "inside";
-    }
-    if (!supportsChildren(target)) {
-      const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-      return event.clientY < rect.top + rect.height / 2 ? "before" : "after";
-    }
-
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    const ratio = (event.clientY - rect.top) / Math.max(rect.height, 1);
-    if (ratio < 0.22) {
-      return "before";
-    }
-    if (ratio > 0.78) {
-      return "after";
-    }
-    return "inside";
-  }
-
-  function beginCatalogDrag(componentId: string, event: DragEvent): void {
-    if (componentId === "layout.page") {
-      event.preventDefault();
-      return;
-    }
-    dragging.value = { type: "catalog", componentId };
-    event.dataTransfer?.setData(
-      "application/x-pageforge-component",
-      componentId,
-    );
-    if (event.dataTransfer) {
-      event.dataTransfer.effectAllowed = "copy";
-    }
-  }
-
-  function beginNodeDrag(nodeId: string, event: DragEvent): void {
-    dragging.value = { type: "node", nodeId };
-    event.dataTransfer?.setData("application/x-pageforge-node", nodeId);
-    if (event.dataTransfer) {
-      event.dataTransfer.effectAllowed = "move";
-    }
-  }
-
-  function beginPresetDrag(presetId: string, event: DragEvent): void {
-    dragging.value = { type: "preset", presetId };
-    event.dataTransfer?.setData(
-      "application/x-pageforge-preset",
-      presetId,
-    );
-    if (event.dataTransfer) {
-      event.dataTransfer.effectAllowed = "copy";
-    }
-  }
-
-  function clearDrag(): void {
-    dragging.value = null;
-    dropTarget.value = null;
-  }
-
-  function dropAt(
-    targetId: string,
-    position: DropPosition,
-  ): boolean {
-    const payload = dragging.value;
-    if (!payload) {
-      return false;
-    }
-
-    const changed =
-      payload.type === "catalog"
-        ? addComponent(payload.componentId, targetId, position)
-        : payload.type === "preset"
-          ? addPreset(payload.presetId, targetId, position)
-        : moveExistingNode(payload.nodeId, targetId, position);
-    clearDrag();
-    return changed;
-  }
-
   function restoreSnapshot(snapshotId: string): void {
     const snapshot = snapshots.value.find((item) => item.id === snapshotId);
     if (!snapshot) {
@@ -690,6 +580,9 @@ export function usePageEditor(source: PageDocument) {
       page.value.root.children[0]?.id ??
       page.value.root.id;
     lastPropertyEdit = { key: "", at: 0 };
+    // External Agent/cloud changes are authoritative. Store the new page
+    // immediately so reload cannot restore an older browser copy.
+    flushPage();
   }
 
   function repairPageBehaviors(): number {
@@ -715,13 +608,12 @@ export function usePageEditor(source: PageDocument) {
     autosaveLabel,
     canUndo,
     canRedo,
-    dragging,
-    dropTarget,
     addComponent,
     addPreset,
     moveExistingNode,
     duplicateExistingNode,
     removeExistingNode,
+    clearPageContent,
     moveExistingSibling,
     updateNodeProp,
     updateNodeDisplayName,
@@ -730,13 +622,6 @@ export function usePageEditor(source: PageDocument) {
     updateNodeStyle,
     updateNodeSize,
     detachPreset,
-    canDropAt,
-    dropPositionFor,
-    beginCatalogDrag,
-    beginPresetDrag,
-    beginNodeDrag,
-    clearDrag,
-    dropAt,
     undo,
     redo,
     restoreSnapshot,

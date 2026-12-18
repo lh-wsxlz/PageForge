@@ -17,6 +17,10 @@ from app.schemas.integration import (
 )
 from app.schemas.page import ContractModel, PageDocument, ValidationIssue
 from app.schemas.patch import PagePatch, PatchDiff
+from app.schemas.module import (
+    AgentAssetSummary,
+    ReusableModuleCandidate,
+)
 
 
 DRAFT_KEY_PATTERN = r"^[a-z][a-z0-9._-]{0,59}$"
@@ -208,6 +212,10 @@ class ChangeSetApplyResult(ContractModel):
     diff: PatchDiff | None = None
     id_mappings: dict[str, str] = Field(default_factory=dict)
     resource_versions: dict[str, str] = Field(default_factory=dict)
+    used_assets: list[AgentAssetSummary] = Field(default_factory=list)
+    reuse_candidates: list[ReusableModuleCandidate] = Field(
+        default_factory=list
+    )
 
 
 class PreparedChangeSetResource(ContractModel):

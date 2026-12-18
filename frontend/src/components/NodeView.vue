@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { computed, type Component } from "vue";
+import {
+  computed,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+  type Component,
+} from "vue";
 
-import type { DropPosition } from "@/editor/pageOperations";
 import type {
   PageRuntimeApi,
   RuntimeScope,
@@ -15,25 +21,40 @@ import {
 import { structuredStyleToCss } from "@/styles/pageStyle";
 import type { ComponentManifest, ComponentNode } from "@/types/page";
 
+const previewApiBase = (
+  import.meta.env.VITE_API_BASE ?? ""
+).replace(/\/$/, "");
+
+function customComponentPreviewUrl(
+  componentId: string,
+  version: string,
+  fill: boolean,
+): string {
+  const query = new URLSearchParams({ embedded: "1" });
+  if (fill) {
+    query.set("fill", "1");
+  }
+  return (
+    `${previewApiBase}/api/custom-components/` +
+    `${encodeURIComponent(componentId)}/versions/` +
+    `${encodeURIComponent(version)}/preview?${query.toString()}`
+  );
+}
+
 const props = defineProps<{
   node: ComponentNode;
   selected: boolean;
-  dragging?: boolean;
-  dropPosition?: DropPosition | null;
   runtime?: PageRuntimeApi;
   scope?: RuntimeScope;
   interactive?: boolean;
   editable?: boolean;
+  viewportHeightMode?: "viewport" | "container";
   customComponents?: Record<string, Component>;
   customManifests?: Record<string, ComponentManifest>;
 }>();
 
 const emit = defineEmits<{
   select: [nodeId: string];
-  dragStart: [event: DragEvent, nodeId: string];
-  dragOver: [event: DragEvent, nodeId: string];
-  drop: [event: DragEvent, nodeId: string];
-  dragEnd: [];
   contextMenu: [event: MouseEvent, nodeId: string];
   runtimeEvent: [
     nodeId: string,
@@ -69,6 +90,9 @@ const customComponent = computed(
       `${props.node.componentId}@${props.node.componentVersion}`
     ] ?? props.customComponents?.[props.node.componentId],
 );
+const customFrame = ref<HTMLIFrameElement | null>(null);
+const customFrameWidth = ref(300);
+const customFrameHeight = ref(260);
 const registeredManifest = computed(
   () =>
     customManifest.value ??
@@ -137,6 +161,51 @@ const style = computed(() => {
     nextStyle.gap = `${String(resolvedProps.value.gap ?? 12)}px`;
   }
 
+  if (props.viewportHeightMode === "container") {
+    for (const [key, value] of Object.entries(nextStyle)) {
+      if (typeof value === "string") {
+        nextStyle[key] = value.replace(
+          /\b(\d+(?:\.\d+)?)vh\b/gi,
+          "$1cqh",
+        );
+      }
+    }
+  }
+
+  return nextStyle;
+});
+
+const fillsCustomFrame = computed(() => Boolean(style.value.height));
+const customPreviewUrl = computed(() => {
+  if (
+    !props.node.componentId.startsWith("custom.") ||
+    customComponent.value
+  ) {
+    return null;
+  }
+  return customComponentPreviewUrl(
+    props.node.componentId,
+    props.node.componentVersion,
+    fillsCustomFrame.value,
+  );
+});
+const isCustomEmbed = computed(
+  () => customPreviewUrl.value !== null,
+);
+const customFrameStyle = computed(() => ({
+  height: fillsCustomFrame.value
+    ? "100%"
+    : `${customFrameHeight.value}px`,
+}));
+
+const customEmbedStyle = computed(() => {
+  const nextStyle = { ...style.value };
+  if (!nextStyle.width && !nextStyle.minWidth) {
+    nextStyle.width = `${customFrameWidth.value}px`;
+  }
+  if (!nextStyle.maxWidth) {
+    nextStyle.maxWidth = "100%";
+  }
   return nextStyle;
 });
 
@@ -161,10 +230,9 @@ const classes = computed(() => [
   )}`,
   {
     "node--selected": props.selected,
-    "node--dragging": props.dragging,
-    "node--drop-inside": props.dropPosition === "inside",
-    "node--drop-before": props.dropPosition === "before",
-    "node--drop-after": props.dropPosition === "after",
+    "node--custom-embed": isCustomEmbed.value,
+    "node--custom-editable":
+      isCustomEmbed.value && props.editable === true,
   },
 ]);
 
@@ -319,25 +387,120 @@ function handleContextMenu(event: MouseEvent): void {
     emit("contextMenu", event, props.node.id);
   }
 }
+
+function postCustomProps(): void {
+  const target = customFrame.value?.contentWindow;
+  if (!target || !isCustomEmbed.value) {
+    return;
+  }
+  try {
+    const serialized = JSON.parse(
+      JSON.stringify(resolvedProps.value),
+    ) as Record<string, unknown>;
+    target.postMessage(
+      {
+        type: "pageforge:props",
+        props: serialized,
+      },
+      "*",
+    );
+  } catch {
+    // Keep the default props if a bound value is not serializable.
+  }
+}
+
+function handleCustomPreviewLoad(): void {
+  postCustomProps();
+}
+
+function handleCustomPreviewMessage(event: MessageEvent): void {
+  if (event.source !== customFrame.value?.contentWindow) {
+    return;
+  }
+  const data = event.data as
+    | { type?: unknown; width?: unknown; height?: unknown }
+    | null;
+  if (data?.type === "pageforge:preview-ready") {
+    postCustomProps();
+    return;
+  }
+  if (
+    data?.type === "pageforge:preview-size" &&
+    typeof data.height === "number" &&
+    Number.isFinite(data.height)
+  ) {
+    if (
+      typeof data.width === "number" &&
+      Number.isFinite(data.width)
+    ) {
+      const nextWidth = Math.min(
+        1600,
+        Math.max(80, Math.ceil(data.width)),
+      );
+      if (nextWidth !== customFrameWidth.value) {
+        customFrameWidth.value = nextWidth;
+      }
+    }
+    const nextHeight = Math.min(
+      1800,
+      Math.max(80, Math.ceil(data.height)),
+    );
+    if (nextHeight !== customFrameHeight.value) {
+      customFrameHeight.value = nextHeight;
+    }
+  }
+}
+
+watch(
+  resolvedProps,
+  () => {
+    postCustomProps();
+  },
+  { deep: true },
+);
+
+onMounted(() => {
+  window.addEventListener("message", handleCustomPreviewMessage);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("message", handleCustomPreviewMessage);
+});
 </script>
 
 <template>
+  <div
+    v-if="isCustomEmbed"
+    v-bind="attributes"
+    :class="classes"
+    :style="customEmbedStyle"
+    :data-node-id="node.id"
+    :data-component="node.componentId"
+    @click.stop="handleClick"
+    @contextmenu.stop.prevent="handleContextMenu"
+  >
+    <iframe
+      ref="customFrame"
+      class="node__custom-frame"
+      :src="customPreviewUrl ?? undefined"
+      :style="customFrameStyle"
+      sandbox="allow-scripts"
+      :title="`自定义组件预览：${registeredManifest?.title ?? node.componentId}`"
+      @load="handleCustomPreviewLoad"
+    ></iframe>
+  </div>
   <component
+    v-else
     :is="customComponent ?? tag"
     v-bind="customComponent ? resolvedProps : attributes"
     :class="classes"
     :style="style"
     :data-node-id="node.id"
     :data-component="node.componentId"
-    :draggable="editable && node.componentId !== 'layout.page'"
     @click.stop="handleClick"
     @input.stop="handleInput"
     @focus="handleFocus"
     @blur="handleBlur"
-    @dragstart.stop="emit('dragStart', $event, node.id)"
-    @dragover.stop.prevent="emit('dragOver', $event, node.id)"
-    @drop.stop.prevent="emit('drop', $event, node.id)"
-    @dragend.stop="emit('dragEnd')"
     @contextmenu.stop.prevent="handleContextMenu"
   >
     <template v-if="customComponent">

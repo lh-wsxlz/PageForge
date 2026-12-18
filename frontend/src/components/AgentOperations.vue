@@ -310,17 +310,24 @@ function memoryKindLabel(kind: string): string {
 }
 
 function memorySourceLabel(source: string): string {
-  return source === "agent" ? "Agent" : "用户";
+  if (source === "agent") {
+    return "Agent";
+  }
+  if (source === "feedback") {
+    return "用户反馈";
+  }
+  return "用户";
 }
 
 function runStatusLabel(status: string): string {
   const labels: Record<string, string> = {
     applied: "已应用",
     awaiting_confirmation: "待确认",
+    needs_clarification: "待澄清",
     failed: "失败",
-    cancelled: "已取消",
+    cancelled: "已暂停",
     running: "运行中",
-    cancel_requested: "取消中",
+    cancel_requested: "暂停中",
   };
   return labels[status] ?? status;
 }
@@ -607,6 +614,7 @@ onMounted(() => {
                 <option value="">全部来源</option>
                 <option value="user">用户</option>
                 <option value="agent">Agent</option>
+                <option value="feedback">用户反馈</option>
               </select>
               <button type="submit">筛选</button>
             </form>

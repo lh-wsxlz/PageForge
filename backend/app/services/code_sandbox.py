@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ from app.schemas.component import (
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 FRONTEND_ROOT = PROJECT_ROOT / "frontend"
 DEFAULT_SANDBOX_ROOT = FRONTEND_ROOT / ".code-sandbox"
+PREVIEW_CACHE_VERSION = "3"
 
 BLOCKED_PATTERNS: list[tuple[str, str, str]] = [
     (r"\bfetch\s*\(", "network_api", "禁止调用 fetch。"),
@@ -59,6 +62,38 @@ class CodeSandboxService:
             or (Path(configured) if configured else DEFAULT_SANDBOX_ROOT)
         )
         self._timeout = timeout_seconds
+        self._preview_lock = threading.Lock()
+
+    def ensure_preview(
+        self,
+        manifest: CustomComponentManifest,
+        files: list[ComponentFilePatch],
+        cache_key: str,
+    ) -> CodeValidationResult:
+        """Build a stable cached preview for an immutable component version."""
+
+        digest = hashlib.sha256(
+            f"{PREVIEW_CACHE_VERSION}:{cache_key}".encode("utf-8")
+        ).hexdigest()[:32]
+        preview_id = f"pv_{digest}"
+        if self.preview_index(preview_id) is not None:
+            return CodeValidationResult(
+                valid=True,
+                compiled=True,
+                preview_id=preview_id,
+            )
+        with self._preview_lock:
+            if self.preview_index(preview_id) is not None:
+                return CodeValidationResult(
+                    valid=True,
+                    compiled=True,
+                    preview_id=preview_id,
+                )
+            return self.validate(
+                manifest,
+                files,
+                preview_id=preview_id,
+            )
 
     def validate(
         self,
@@ -326,13 +361,111 @@ def _preview_app(
     entry = entry_file.removesuffix(".vue")
     props = json.dumps(default_props, ensure_ascii=False)
     return f"""<script setup lang="ts">
+import {{
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+}} from "vue";
+
 import Component from "@/custom/{entry}.vue";
 
-const props = {props} as Record<string, unknown>;
+const defaultProps = {props} as Record<string, unknown>;
+const props = ref<Record<string, unknown>>({{ ...defaultProps }});
+const previewQuery = new URLSearchParams(window.location.search);
+const embedded = previewQuery.has("embedded");
+const fill = embedded && previewQuery.has("fill");
+let resizeObserver: ResizeObserver | null = null;
+let sizeFrame = 0;
+
+function isRecord(value: unknown): value is Record<string, unknown> {{
+  return typeof value === "object" && value !== null &&
+    !Array.isArray(value);
+}}
+
+function notifySize(): void {{
+  if (!embedded) {{
+    return;
+  }}
+  if (sizeFrame) {{
+    cancelAnimationFrame(sizeFrame);
+  }}
+  sizeFrame = requestAnimationFrame(() => {{
+    sizeFrame = 0;
+    const root = document.querySelector<HTMLElement>(".preview-shell");
+    const rect = root?.getBoundingClientRect();
+    window.parent.postMessage(
+      {{
+        type: "pageforge:preview-size",
+        width: Math.ceil(
+          Math.max(
+            document.documentElement.scrollWidth,
+            document.body.scrollWidth,
+            rect?.width ?? 0,
+          ),
+        ),
+        height: Math.ceil(
+          Math.max(
+            document.documentElement.scrollHeight,
+            rect?.height ?? 0,
+          ),
+        ),
+      }},
+      "*",
+    );
+  }});
+}}
+
+function onMessage(event: MessageEvent): void {{
+  if (event.source !== window.parent) {{
+    return;
+  }}
+  const data = event.data as
+    | {{ type?: unknown; props?: unknown }}
+    | null;
+  if (data?.type === "pageforge:props" && isRecord(data.props)) {{
+    props.value = {{ ...defaultProps, ...data.props }};
+    void nextTick(notifySize);
+  }}
+}}
+
+onMounted(() => {{
+  if (embedded) {{
+    document.documentElement.classList.add("is-embedded");
+  }}
+  if (fill) {{
+    document.documentElement.classList.add("is-fill");
+  }}
+  window.addEventListener("message", onMessage);
+  const root = document.querySelector<HTMLElement>(".preview-shell");
+  if (embedded && root && typeof ResizeObserver !== "undefined") {{
+    resizeObserver = new ResizeObserver(notifySize);
+    resizeObserver.observe(root);
+  }}
+  window.parent.postMessage(
+    {{ type: "pageforge:preview-ready" }},
+    "*",
+  );
+  void nextTick(notifySize);
+}});
+
+onBeforeUnmount(() => {{
+  resizeObserver?.disconnect();
+  window.removeEventListener("message", onMessage);
+  if (sizeFrame) {{
+    cancelAnimationFrame(sizeFrame);
+  }}
+}});
 </script>
 
 <template>
-  <main class="preview-shell">
+  <main
+    class="preview-shell"
+    :class="{{
+      'preview-shell--embedded': embedded,
+      'preview-shell--fill': fill,
+    }}"
+  >
     <Component v-bind="props" />
   </main>
 </template>
@@ -382,6 +515,37 @@ body {
   display: grid;
   place-items: center;
   padding: 24px;
+}
+
+html.is-embedded,
+html.is-embedded body {
+  min-height: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+html.is-embedded #app {
+  min-height: 0;
+}
+
+html.is-embedded.is-fill,
+html.is-embedded.is-fill body,
+html.is-embedded.is-fill #app {
+  width: 100%;
+  height: 100%;
+}
+
+.preview-shell--embedded {
+  min-height: 0;
+  display: block;
+  place-items: normal;
+  padding: 0;
+}
+
+.preview-shell--embedded.preview-shell--fill {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
 }
 """
 

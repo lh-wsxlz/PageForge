@@ -1,37 +1,95 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 
-import { getAgentChangeSetPreview } from "@/agent/agentApi";
+import {
+  createAgentConversation,
+  deleteAgentConversation,
+  getAgentChangeSetPreview,
+  getAgentConversation,
+  listAgentConversations,
+  renameAgentConversation,
+  submitAgentFeedback,
+} from "@/agent/agentApi";
+import { saveReuseCandidate } from "@/module/moduleApi";
 import { componentById } from "@/registry/components";
 import type {
+  AgentAssetSummary,
   AgentChangeSetPreview,
+  AgentConversationMessage,
+  AgentConversationSummary,
+  AgentFeedbackTag,
   AgentModelCall,
   AgentRunResult,
   ChangeSetResourcePreview,
   NodeChange,
 } from "@/types/agent";
+import type { ReusableModuleCandidate } from "@/types/module";
 
 const props = defineProps<{
-  open: boolean;
   busy: boolean;
   result: AgentRunResult | null;
   error: string;
   notice: string;
   selectedLabel: string;
+  pageId: string;
   canCancel: boolean;
+  pausing?: boolean;
+  readonlyResult?: boolean;
+  historyRevision?: number;
+  reuseCandidates?: ReusableModuleCandidate[];
+  usedAssets?: AgentAssetSummary[];
+  candidateRunId?: string | null;
 }>();
 
 const emit = defineEmits<{
-  toggle: [];
-  run: [instruction: string];
+  run: [instruction: string, conversationId?: string];
+  resume: [runId: string];
   amend: [instruction: string];
   cancel: [];
   confirm: [];
   discard: [];
+  reset: [];
+  openRun: [runId: string];
+  clarify: [answer: string];
 }>();
 
 const instruction = ref("");
+const instructionInput = ref<HTMLTextAreaElement | null>(null);
+const composingInstruction = ref(false);
 const changeSetPreview = ref<AgentChangeSetPreview | null>(null);
+const historyOpen = ref(false);
+const conversations = ref<AgentConversationSummary[]>([]);
+const activeConversationId = ref<string | null>(null);
+const chatMessages = ref<AgentConversationMessage[]>([]);
+const historyLoading = ref(false);
+const historyError = ref("");
+const preparingConversation = ref(false);
+const chatViewport = ref<HTMLElement | null>(null);
+const clarificationAnswer = ref("");
+const feedbackRunId = ref<string | null>(null);
+const feedbackComment = ref("");
+const feedbackTags = ref<AgentFeedbackTag[]>([]);
+const feedbackRemember = ref(true);
+const feedbackBusy = ref(false);
+const feedbackError = ref("");
+const feedbackSaved = ref<Record<string, string>>({});
+const savingCandidateId = ref<string | null>(null);
+const candidateError = ref("");
+const savedCandidates = ref<Record<string, string>>({});
+const dismissedCandidates = ref<string[]>([]);
+let messageLoadSequence = 0;
+const feedbackOptions: Array<{
+  id: AgentFeedbackTag;
+  label: string;
+}> = [
+  { id: "roundness", label: "圆角" },
+  { id: "color", label: "配色" },
+  { id: "layout", label: "布局" },
+  { id: "typography", label: "排版" },
+  { id: "interaction", label: "交互" },
+  { id: "code", label: "代码" },
+  { id: "other", label: "其他" },
+];
 const quickPrompts = [
   "在这里添加一个按钮",
   "把页面改名为订单中心",
@@ -42,10 +100,24 @@ const status = computed(() => {
   if (props.busy) {
     return "运行中";
   }
-  if (props.result?.status === "cancelled") {
-    return "已停止";
+  if (props.error) {
+    return "未完成";
   }
-  if (props.error || props.result?.status === "failed") {
+  if (props.result?.canResume) {
+    return props.result.status === "cancelled"
+      ? "已暂停"
+      : "可继续";
+  }
+  if (props.readonlyResult) {
+    return "历史记录";
+  }
+  if (props.result?.status === "needs_clarification") {
+    return "待澄清";
+  }
+  if (props.result?.status === "cancelled") {
+    return "已中断";
+  }
+  if (props.result?.status === "failed") {
     return "未完成";
   }
   if (props.result?.status === "awaiting_confirmation") {
@@ -144,6 +216,7 @@ const resourceRows = computed<ChangeSetResourcePreview[]>(() => {
 watch(
   () => [props.result?.runId, props.result?.status] as const,
   async ([runId, status]) => {
+    clarificationAnswer.value = "";
     changeSetPreview.value = null;
     if (
       !runId ||
@@ -161,8 +234,230 @@ watch(
   { immediate: true },
 );
 
+async function loadConversations(): Promise<void> {
+  historyLoading.value = true;
+  try {
+    conversations.value = await listAgentConversations();
+    if (
+      activeConversationId.value &&
+      !conversations.value.some(
+        (item) => item.id === activeConversationId.value,
+      )
+    ) {
+      activeConversationId.value = null;
+      chatMessages.value = [];
+    }
+    historyError.value = "";
+  } catch (error) {
+    historyError.value =
+      error instanceof Error ? error.message : "加载对话记录失败。";
+  } finally {
+    historyLoading.value = false;
+  }
+}
+
+async function loadActiveMessages(): Promise<void> {
+  const conversationId = activeConversationId.value;
+  if (!conversationId) {
+    chatMessages.value = [];
+    return;
+  }
+  const requestSequence = ++messageLoadSequence;
+  try {
+    const detail = await getAgentConversation(conversationId);
+    if (
+      requestSequence !== messageLoadSequence ||
+      activeConversationId.value !== conversationId
+    ) {
+      return;
+    }
+    chatMessages.value = detail.messages;
+    historyError.value = "";
+    await scrollChatToBottom();
+  } catch (error) {
+    historyError.value =
+      error instanceof Error ? error.message : "加载对话内容失败。";
+  }
+}
+
+async function scrollChatToBottom(): Promise<void> {
+  await nextTick();
+  if (chatViewport.value) {
+    chatViewport.value.scrollTop =
+      chatViewport.value.scrollHeight;
+  }
+}
+
+async function selectConversation(
+  conversation: AgentConversationSummary,
+): Promise<void> {
+  if (props.busy || preparingConversation.value) {
+    return;
+  }
+  activeConversationId.value = conversation.id;
+  instruction.value = "";
+  composingInstruction.value = false;
+  historyOpen.value = false;
+  await loadActiveMessages();
+  const lastRun = [...chatMessages.value]
+    .reverse()
+    .find((message) => message.runId);
+  if (lastRun?.runId) {
+    emit("openRun", lastRun.runId);
+  } else {
+    emit("reset");
+  }
+}
+
+function newConversation(): void {
+  if (props.busy || preparingConversation.value) {
+    return;
+  }
+  messageLoadSequence += 1;
+  activeConversationId.value = null;
+  chatMessages.value = [];
+  instruction.value = "";
+  composingInstruction.value = false;
+  historyError.value = "";
+  historyOpen.value = false;
+  emit("reset");
+}
+
+async function removeConversation(
+  conversation: AgentConversationSummary,
+): Promise<void> {
+  if (props.busy || preparingConversation.value) {
+    return;
+  }
+  if (
+    typeof window !== "undefined" &&
+    !window.confirm(`删除对话“${conversation.title}”？`)
+  ) {
+    return;
+  }
+  try {
+    await deleteAgentConversation(conversation.id);
+    if (activeConversationId.value === conversation.id) {
+      messageLoadSequence += 1;
+      activeConversationId.value = null;
+      chatMessages.value = [];
+      instruction.value = "";
+      composingInstruction.value = false;
+      emit("reset");
+    }
+    await loadConversations();
+  } catch (error) {
+    historyError.value =
+      error instanceof Error ? error.message : "删除对话失败。";
+  }
+}
+
+async function renameConversation(
+  conversation: AgentConversationSummary,
+): Promise<void> {
+  if (props.busy || typeof window === "undefined") {
+    return;
+  }
+  const title = window.prompt("重命名对话", conversation.title)?.trim();
+  if (!title || title === conversation.title) {
+    return;
+  }
+  try {
+    const updated = await renameAgentConversation(
+      conversation.id,
+      title,
+    );
+    conversations.value = conversations.value.map((item) =>
+      item.id === conversation.id
+        ? { ...item, title: updated.title }
+        : item,
+    );
+    historyError.value = "";
+  } catch (error) {
+    historyError.value =
+      error instanceof Error ? error.message : "重命名对话失败。";
+  }
+}
+
+function conversationTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
+
+function messageStatusLabel(status?: string | null): string {
+  const labels: Record<string, string> = {
+    running: "执行中",
+    awaiting_confirmation: "待确认",
+    needs_clarification: "待澄清",
+    applied: "已应用",
+    failed: "未完成",
+    cancelled: "已暂停",
+  };
+  return status ? labels[status] ?? status : "";
+}
+
+watch(
+  () =>
+    [
+      props.result?.runId,
+      props.result?.conversationId,
+      props.result?.status,
+      props.error,
+    ] as const,
+  async ([, conversationId]) => {
+    if (props.busy) {
+      return;
+    }
+    if (conversationId) {
+      activeConversationId.value = conversationId;
+    }
+    await loadConversations();
+    if (activeConversationId.value) {
+      await loadActiveMessages();
+    }
+  },
+);
+
+watch(
+  () => props.historyRevision,
+  async () => {
+    if (props.busy) {
+      return;
+    }
+    await loadConversations();
+    if (activeConversationId.value) {
+      await loadActiveMessages();
+    }
+  },
+);
+
+watch(
+  () => props.candidateRunId,
+  () => {
+    savedCandidates.value = {};
+    dismissedCandidates.value = [];
+    candidateError.value = "";
+  },
+);
+
+onMounted(() => {
+  void loadConversations();
+});
+
 const canRun = computed(
-  () => !props.busy && instruction.value.trim().length > 0,
+  () =>
+    !props.busy &&
+    !preparingConversation.value &&
+    !composingInstruction.value &&
+    instruction.value.trim().length > 0,
 );
 
 const taskRows = computed(() => {
@@ -349,6 +644,16 @@ function resourceKindLabel(kind: string): string {
   return labels[kind] ?? kind;
 }
 
+function assetKindLabel(kind: string): string {
+  const labels: Record<string, string> = {
+    module: "复用模块",
+    preset: "预设",
+    component: "组件",
+    token: "样式变量",
+  };
+  return labels[kind] ?? kind;
+}
+
 function resourceVersionLabel(row: ChangeSetResourcePreview): string {
   if (row.plannedVersion) {
     return `${row.mode === "create" ? "新建" : "更新"} · v${row.plannedVersion}`;
@@ -359,48 +664,250 @@ function resourceVersionLabel(row: ChangeSetResourcePreview): string {
   return "新建";
 }
 
-function submit(): void {
-  if (canRun.value) {
-    emit("run", instruction.value.trim());
+function currentInstruction(): string {
+  return (
+    instructionInput.value?.value ??
+    instruction.value
+  ).trim();
+}
+
+function syncInstructionFromInput(): void {
+  if (instructionInput.value) {
+    instruction.value = instructionInput.value.value;
   }
+}
+
+function handleInstructionCompositionStart(): void {
+  composingInstruction.value = true;
+}
+
+function handleInstructionCompositionEnd(): void {
+  composingInstruction.value = false;
+  syncInstructionFromInput();
+}
+
+function handleInstructionKeydown(event: KeyboardEvent): void {
+  if (
+    event.isComposing ||
+    composingInstruction.value ||
+    event.keyCode === 229
+  ) {
+    return;
+  }
+  if (
+    event.key === "Enter" &&
+    (event.ctrlKey || event.metaKey)
+  ) {
+    event.preventDefault();
+    syncInstructionFromInput();
+    void submit();
+  }
+}
+
+async function submit(): Promise<void> {
+  syncInstructionFromInput();
+  const prompt = currentInstruction();
+  if (
+    !prompt ||
+    props.busy ||
+    preparingConversation.value ||
+    composingInstruction.value
+  ) {
+    return;
+  }
+  messageLoadSequence += 1;
+  let conversationId = activeConversationId.value ?? undefined;
+  preparingConversation.value = true;
+  try {
+    if (!conversationId) {
+      const created = await createAgentConversation(props.pageId);
+      conversationId = created.id;
+      activeConversationId.value = created.id;
+      conversations.value = [
+        created,
+        ...conversations.value.filter(
+          (item) => item.id !== created.id,
+        ),
+      ];
+    }
+  } catch (error) {
+    historyError.value =
+      error instanceof Error ? error.message : "新建对话失败。";
+  } finally {
+    preparingConversation.value = false;
+  }
+  chatMessages.value = [
+    ...chatMessages.value,
+    {
+      id: -Date.now(),
+      conversationId: conversationId ?? "",
+      role: "user",
+      content: prompt,
+      status: "running",
+      createdAt: new Date().toISOString(),
+      pending: true,
+    },
+  ];
+  emit("run", prompt, conversationId);
+  if (currentInstruction() === prompt) {
+    instruction.value = "";
+  }
+  await scrollChatToBottom();
 }
 
 function usePrompt(prompt: string): void {
   instruction.value = prompt;
 }
 
+function resumeFromCheckpoint(): void {
+  const runId = props.result?.runId;
+  if (!runId || !props.result?.canResume || props.busy) {
+    return;
+  }
+  emit("resume", runId);
+}
+
 function sendAmendment(): void {
-  const value = instruction.value.trim();
+  const value = currentInstruction();
   if (!props.busy || !value) {
     return;
   }
   emit("amend", value);
-  instruction.value = "";
+  if (currentInstruction() === value) {
+    instruction.value = "";
+  }
+}
+
+function submitClarification(useDefault = false): void {
+  if (props.busy || props.readonlyResult) {
+    return;
+  }
+  const clarification = props.result?.plan?.clarification;
+  if (!clarification) {
+    return;
+  }
+  const answer = clarificationAnswer.value.trim();
+  if (!answer && !useDefault) {
+    return;
+  }
+  emit(
+    "clarify",
+    answer || "按默认假设继续。",
+  );
+}
+
+function openFeedback(runId: string): void {
+  feedbackRunId.value = runId;
+  feedbackComment.value = "";
+  feedbackTags.value = [];
+  feedbackRemember.value = true;
+  feedbackError.value = "";
+}
+
+function toggleFeedbackTag(tag: AgentFeedbackTag): void {
+  feedbackTags.value = feedbackTags.value.includes(tag)
+    ? feedbackTags.value.filter((item) => item !== tag)
+    : [...feedbackTags.value, tag];
+}
+
+async function submitFeedback(): Promise<void> {
+  const runId = feedbackRunId.value;
+  if (!runId || feedbackBusy.value) {
+    return;
+  }
+  if (!feedbackComment.value.trim() && !feedbackTags.value.length) {
+    feedbackError.value = "请填写反馈内容或至少选择一个标签。";
+    return;
+  }
+  feedbackBusy.value = true;
+  feedbackError.value = "";
+  try {
+    const result = await submitAgentFeedback({
+      runId,
+      tags: feedbackTags.value,
+      comment: feedbackComment.value.trim(),
+      remember: feedbackRemember.value,
+    });
+    feedbackSaved.value = {
+      ...feedbackSaved.value,
+      [runId]: result.message,
+    };
+    feedbackRunId.value = null;
+  } catch (error) {
+    feedbackError.value =
+      error instanceof Error ? error.message : "提交反馈失败。";
+  } finally {
+    feedbackBusy.value = false;
+  }
+}
+
+const visibleReuseCandidates = computed(() =>
+  (props.reuseCandidates ?? []).filter(
+    (candidate) =>
+      !dismissedCandidates.value.includes(candidate.candidateId),
+  ),
+);
+
+function dismissCandidate(candidateId: string): void {
+  dismissedCandidates.value = [
+    ...dismissedCandidates.value,
+    candidateId,
+  ];
+}
+
+async function saveCandidate(
+  candidate: ReusableModuleCandidate,
+): Promise<void> {
+  if (
+    !props.candidateRunId ||
+    savingCandidateId.value ||
+    savedCandidates.value[candidate.candidateId]
+  ) {
+    return;
+  }
+  savingCandidateId.value = candidate.candidateId;
+  candidateError.value = "";
+  try {
+    const result = await saveReuseCandidate(
+      props.candidateRunId,
+      candidate.candidateId,
+    );
+    savedCandidates.value = {
+      ...savedCandidates.value,
+      [candidate.candidateId]: result.message,
+    };
+  } catch (error) {
+    candidateError.value =
+      error instanceof Error
+        ? error.message
+        : "保存可复用模块失败。";
+  } finally {
+    savingCandidateId.value = null;
+  }
 }
 
 </script>
 
 <template>
-  <aside class="agent-dock" :class="{ 'agent-dock--open': open }">
+  <aside class="agent-dock" aria-label="Agent 对话">
     <header class="agent-dock__bar">
-      <button
-        class="agent-dock__headline"
-        type="button"
-        :aria-expanded="open"
-        @click="emit('toggle')"
-      >
-        <span class="agent-dock__mark" aria-hidden="true">&gt;_</span>
+      <div class="agent-dock__headline">
+        <span class="agent-dock__mark" aria-hidden="true">
+          <i></i>
+        </span>
         <span>
           <strong>Page Agent</strong>
-          <small>{{ selectedLabel }}</small>
+          <small>{{ historyOpen ? "历史对话" : selectedLabel }}</small>
         </span>
-      </button>
+      </div>
       <span
         class="agent-dock__status"
         :class="{
           'agent-dock__status--busy': busy,
           'agent-dock__status--pending':
-            result?.status === 'awaiting_confirmation',
+            !readonlyResult &&
+            (result?.status === 'awaiting_confirmation' ||
+              result?.status === 'needs_clarification'),
           'agent-dock__status--error':
             error ||
             result?.status === 'failed' ||
@@ -410,44 +917,232 @@ function sendAmendment(): void {
         {{ status }}
       </span>
       <button
-        class="agent-dock__toggle"
+        class="agent-dock__history-toggle"
         type="button"
-        :aria-label="open ? '收起 Agent' : '展开 Agent'"
-        @click="emit('toggle')"
+        :aria-pressed="historyOpen"
+        @click="historyOpen = !historyOpen"
       >
-        {{ open ? "收起" : "修改页面" }}
+        {{ historyOpen ? "返回对话" : "对话记录" }}
       </button>
     </header>
 
-    <Transition name="agent-dock">
-      <section v-if="open" class="agent-dock__body">
-        <form class="agent-prompt" @submit.prevent="submit">
-          <label for="agent-instruction">描述你希望如何修改当前页面</label>
-          <textarea
-            id="agent-instruction"
-            v-model="instruction"
-            rows="3"
-            maxlength="2000"
-            placeholder="例如：在搜索区域添加一个按钮"
-            @keydown.ctrl.enter.prevent="submit"
-            @keydown.meta.enter.prevent="submit"
-          ></textarea>
-          <div class="agent-prompt__footer">
-            <div class="agent-quick-prompts" aria-label="示例指令">
+    <section class="agent-dock__body">
+        <div class="agent-chat-layout">
+          <aside
+            v-if="historyOpen"
+            class="agent-history"
+            aria-label="Agent 对话记录"
+          >
+            <header class="agent-history__header">
+              <div>
+                <strong>对话记录</strong>
+                <span>继续之前的页面任务</span>
+              </div>
               <button
-                v-for="prompt in quickPrompts"
-                :key="prompt"
                 type="button"
-                @click="usePrompt(prompt)"
+                :disabled="busy"
+                @click="newConversation"
               >
-                {{ prompt }}
+                新对话
               </button>
+            </header>
+
+            <p v-if="historyError" class="agent-history__state is-error">
+              {{ historyError }}
+            </p>
+            <p
+              v-else-if="historyLoading && !conversations.length"
+              class="agent-history__state"
+            >
+              正在加载记录…
+            </p>
+            <p
+              v-else-if="!conversations.length"
+              class="agent-history__state"
+            >
+              发送第一条指令后会自动保存。
+            </p>
+            <div v-else class="agent-history__list">
+              <div
+                v-for="conversation in conversations"
+                :key="conversation.id"
+                class="agent-history__item"
+                :class="{
+                  'is-active': conversation.id === activeConversationId,
+                }"
+              >
+                <button
+                  class="agent-history__open"
+                  type="button"
+                  :disabled="busy"
+                  @click="selectConversation(conversation)"
+                >
+                  <strong>{{ conversation.title }}</strong>
+                  <span>{{ conversation.lastMessage || "暂无消息" }}</span>
+                  <time :datetime="conversation.updatedAt">
+                    {{ conversationTime(conversation.updatedAt) }}
+                  </time>
+                </button>
+                <button
+                  class="agent-history__action"
+                  type="button"
+                  :disabled="busy"
+                  :aria-label="`重命名对话 ${conversation.title}`"
+                  @click="renameConversation(conversation)"
+                >
+                  ✎
+                </button>
+                <button
+                  class="agent-history__delete"
+                  type="button"
+                  :disabled="busy"
+                  :aria-label="`删除对话 ${conversation.title}`"
+                  @click="removeConversation(conversation)"
+                >
+                  ×
+                </button>
+              </div>
             </div>
-            <button class="agent-run-button" type="submit" :disabled="!canRun">
-              {{ busy ? "Graph 运行中" : "生成修改" }}
-            </button>
-          </div>
-        </form>
+          </aside>
+
+          <div v-if="!historyOpen" class="agent-chat-main">
+            <div
+              ref="chatViewport"
+              class="agent-conversation-scroll"
+            >
+              <section
+                v-if="
+                  !chatMessages.length &&
+                  !result &&
+                  !error &&
+                  !notice &&
+                  !busy
+                "
+                class="agent-empty"
+              >
+                <div class="agent-empty__visual" aria-hidden="true">
+                  <span></span>
+                  <i></i>
+                </div>
+                <h2>把想法变成页面修改</h2>
+                <p>
+                  描述你想生成或调整的内容。Agent 会读取当前画布和组件资源，
+                  完成规划、执行与审查后，再把修改交给你确认。
+                </p>
+                <div class="agent-empty__flow" aria-label="Agent 工作流程">
+                  <span><b>规划</b>拆解页面任务</span>
+                  <span><b>执行</b>调用画布与组件工具</span>
+                  <span><b>审查</b>校验后再交给你应用</span>
+                </div>
+              </section>
+
+              <section
+                v-if="chatMessages.length"
+                class="agent-chat"
+                aria-label="当前对话"
+              >
+                <article
+                  v-for="message in chatMessages"
+                  :key="`${message.id}-${message.createdAt}`"
+                  class="agent-chat__message"
+                  :class="`agent-chat__message--${message.role}`"
+                >
+                  <header>
+                    <strong>
+                      {{ message.role === "user" ? "你" : "Page Agent" }}
+                    </strong>
+                    <time :datetime="message.createdAt">
+                      {{ conversationTime(message.createdAt) }}
+                    </time>
+                  </header>
+                  <p>{{ message.content }}</p>
+                  <footer
+                    v-if="
+                      message.role === 'assistant' &&
+                      (message.status || message.runId)
+                    "
+                  >
+                    <span v-if="message.status">
+                      {{ messageStatusLabel(message.status) }}
+                    </span>
+                    <button
+                      v-if="message.runId && !busy"
+                      type="button"
+                      @click="emit('openRun', message.runId)"
+                    >
+                      查看执行详情
+                    </button>
+                    <button
+                      v-if="
+                        message.runId &&
+                        message.status === 'applied' &&
+                        !busy
+                      "
+                      type="button"
+                      @click="openFeedback(message.runId)"
+                    >
+                      反馈偏好
+                    </button>
+                  </footer>
+                  <form
+                    v-if="
+                      message.role === 'assistant' &&
+                      message.runId &&
+                      feedbackRunId === message.runId
+                    "
+                    class="agent-feedback"
+                    @submit.prevent="submitFeedback"
+                  >
+                    <strong>怎样修改会更符合你的要求？</strong>
+                    <div class="agent-feedback__tags">
+                      <button
+                        v-for="tag in feedbackOptions"
+                        :key="tag.id"
+                        type="button"
+                        :aria-pressed="feedbackTags.includes(tag.id)"
+                        :class="{ active: feedbackTags.includes(tag.id) }"
+                        @click="toggleFeedbackTag(tag.id)"
+                      >
+                        {{ tag.label }}
+                      </button>
+                    </div>
+                    <textarea
+                      v-model="feedbackComment"
+                      rows="2"
+                      maxlength="1000"
+                      placeholder="例如：圆角太多，颜色太杂，后续设计应保持克制。"
+                    ></textarea>
+                    <label class="agent-feedback__remember">
+                      <input v-model="feedbackRemember" type="checkbox" />
+                      记住为后续设计偏好
+                    </label>
+                    <p v-if="feedbackError" role="alert">
+                      {{ feedbackError }}
+                    </p>
+                    <div class="agent-feedback__actions">
+                      <button
+                        type="button"
+                        @click="feedbackRunId = null"
+                      >
+                        取消
+                      </button>
+                      <button type="submit" :disabled="feedbackBusy">
+                        {{ feedbackBusy ? "保存中" : "保存反馈" }}
+                      </button>
+                    </div>
+                  </form>
+                  <p
+                    v-if="
+                      message.role === 'assistant' &&
+                      message.runId &&
+                      feedbackSaved[message.runId]
+                    "
+                    class="agent-feedback__saved"
+                  >
+                    {{ feedbackSaved[message.runId] }}
+                  </p>
+                </article>
+              </section>
 
         <p v-if="error" class="agent-message agent-message--error" role="alert">
           {{ error }}
@@ -455,6 +1150,103 @@ function sendAmendment(): void {
         <p v-if="notice" class="agent-message agent-message--notice">
           {{ notice }}
         </p>
+
+        <section
+          v-if="usedAssets?.length"
+          class="agent-used-assets"
+          aria-label="本次复用的资源"
+        >
+          <header>
+            <strong>本次复用</strong>
+            <span>{{ usedAssets.length }} 项</span>
+          </header>
+          <div>
+            <article
+              v-for="asset in usedAssets"
+              :key="`${asset.kind}-${asset.id}-${asset.version}`"
+            >
+              <span>{{ assetKindLabel(asset.kind) }}</span>
+              <strong>{{ asset.title }}</strong>
+              <code v-if="asset.version">
+                {{ asset.id }}@{{ asset.version }}
+              </code>
+            </article>
+          </div>
+        </section>
+
+        <section
+          v-if="visibleReuseCandidates.length"
+          class="agent-reuse-candidates"
+          aria-label="可复用模块候选"
+        >
+          <header>
+            <div>
+              <strong>发现可复用模块</strong>
+              <span>保存后可在后续页面任务中按版本复用</span>
+            </div>
+          </header>
+          <article
+            v-for="candidate in visibleReuseCandidates"
+            :key="candidate.candidateId"
+          >
+            <div class="agent-reuse-candidates__heading">
+              <div>
+                <span>{{ candidate.category }}</span>
+                <strong>{{ candidate.title }}</strong>
+              </div>
+              <small>v{{ candidate.version }}</small>
+            </div>
+            <p>{{ candidate.description }}</p>
+            <div class="agent-reuse-candidates__tags">
+              <span v-for="tag in candidate.tags.slice(0, 4)" :key="tag">
+                {{ tag }}
+              </span>
+            </div>
+            <div class="agent-reuse-candidates__meta">
+              <span>{{ candidate.nodeCount }} 个节点</span>
+              <span>
+                约 {{ candidate.estimatedTokens.toLocaleString("zh-CN") }}
+                Token
+              </span>
+            </div>
+            <p
+              v-if="savedCandidates[candidate.candidateId]"
+              class="agent-reuse-candidates__saved"
+            >
+              {{ savedCandidates[candidate.candidateId] }}
+            </p>
+            <footer v-else>
+              <button
+                type="button"
+                :disabled="savingCandidateId !== null"
+                @click="dismissCandidate(candidate.candidateId)"
+              >
+                忽略
+              </button>
+              <button
+                type="button"
+                :disabled="
+                  savingCandidateId !== null ||
+                  !candidateRunId
+                "
+                @click="saveCandidate(candidate)"
+              >
+                {{
+                  savingCandidateId === candidate.candidateId
+                    ? "保存中"
+                    : "保存为复用模块"
+                }}
+              </button>
+            </footer>
+          </article>
+          <p
+            v-if="candidateError"
+            class="agent-reuse-candidates__error"
+            role="alert"
+          >
+            {{ candidateError }}
+          </p>
+        </section>
 
         <div
           v-if="busy"
@@ -469,9 +1261,10 @@ function sendAmendment(): void {
               v-if="canCancel"
               class="agent-cancel-button"
               type="button"
+              :disabled="pausing"
               @click="emit('cancel')"
             >
-              取消运行
+              {{ pausing ? "正在暂停..." : "暂停运行" }}
             </button>
             <button
               v-if="canCancel && instruction.trim()"
@@ -485,18 +1278,82 @@ function sendAmendment(): void {
         </div>
 
         <section
+          v-if="result?.status === 'needs_clarification'"
+          class="agent-clarification"
+        >
+          <span>开始前需要确认一次</span>
+          <h3>{{ result.plan?.clarification?.question }}</h3>
+          <p
+            v-if="result.plan?.clarification?.assumptions.length"
+          >
+            默认假设：
+            {{
+              result.plan.clarification.assumptions.join("；")
+            }}
+          </p>
+          <template v-if="!readonlyResult">
+            <textarea
+              v-model="clarificationAnswer"
+              rows="2"
+              maxlength="1000"
+              placeholder="补充你的要求，或直接按默认假设继续。"
+            ></textarea>
+            <div class="agent-clarification__actions">
+              <button
+                v-if="result.plan?.clarification?.allowDefaultPlan"
+                type="button"
+                :disabled="busy"
+                @click="submitClarification(true)"
+              >
+                按默认假设继续
+              </button>
+              <button
+                type="button"
+                :disabled="busy || !clarificationAnswer.trim()"
+                @click="submitClarification()"
+              >
+                补充并继续
+              </button>
+            </div>
+          </template>
+        </section>
+
+        <section
           v-if="result && result.status === 'awaiting_confirmation'"
           class="agent-result"
         >
           <div class="agent-result__heading">
             <div>
-              <span>修改预览</span>
+              <span>{{ readonlyResult ? "历史执行详情" : "修改预览" }}</span>
               <h3>{{ result.plan?.summary ?? result.patch?.summary }}</h3>
             </div>
             <code>
-              {{ executionLabel }}
+              {{ readonlyResult ? "只读" : executionLabel }}
             </code>
           </div>
+
+          <section
+            v-if="result.changeRisk?.requiresConfirmation"
+            class="agent-risk-warning"
+            role="alert"
+          >
+            <header>
+              <strong>高风险操作，需要二次确认</strong>
+              <span>尚未影响当前页面</span>
+            </header>
+            <ul>
+              <li
+                v-for="reason in result.changeRisk?.reasons ?? []"
+                :key="reason"
+              >
+                {{ reason }}
+              </li>
+            </ul>
+            <p>
+              该结果删除了较大范围的内容或页面行为。点击应用后还会要求一次明确确认，
+              取消不会改动当前页面。
+            </p>
+          </section>
 
           <div v-if="taskRows.length" class="agent-tasks">
             <div
@@ -562,7 +1419,10 @@ function sendAmendment(): void {
             这个 Patch 没有产生可见的页面差异。
           </p>
 
-          <div class="agent-result__actions">
+          <div
+            v-if="!readonlyResult"
+            class="agent-result__actions"
+          >
             <button type="button" class="agent-discard" @click="emit('discard')">
               放弃修改
             </button>
@@ -572,7 +1432,11 @@ function sendAmendment(): void {
               :disabled="busy"
               @click="emit('confirm')"
             >
-              应用修改
+              {{
+                result.changeRisk?.requiresConfirmation
+                  ? "确认高风险修改"
+                  : "应用修改"
+              }}
             </button>
           </div>
         </section>
@@ -583,17 +1447,38 @@ function sendAmendment(): void {
         >
           <strong>
             {{
-              result.status === "cancelled"
-                ? "运行已停止"
+              result.canResume
+                ? result.status === "cancelled"
+                  ? "运行已暂停，检查点已保留"
+                  : "检查点已保留，可以从上次中断处继续"
+                : result.status === "cancelled"
+                ? "运行已中断"
                 : "这次没有生成可应用的修改"
             }}
           </strong>
           <p>{{ result.error ?? "请调整描述后重试。" }}</p>
+          <p v-if="result.canResume" class="agent-resume-hint">
+            执行计划、已完成步骤和累计用量均已保存；继续后会使用新一轮
+            Token 预算，并从当前步骤接着执行。
+          </p>
           <ul v-if="result.validationIssues.length">
             <li v-for="issue in result.validationIssues" :key="issue.code">
               {{ issue.code }}：{{ issue.message }}
             </li>
           </ul>
+          <div
+            v-if="result.canResume && result.runId"
+            class="agent-result__actions"
+          >
+            <button
+              type="button"
+              class="agent-confirm"
+              :disabled="busy"
+              @click="resumeFromCheckpoint"
+            >
+              从检查点继续运行
+            </button>
+          </div>
         </section>
 
         <section v-if="tokenSummary" class="agent-token-usage">
@@ -666,7 +1551,57 @@ function sendAmendment(): void {
             </ol>
           </details>
         </section>
-      </section>
-    </Transition>
+          </div>
+          <form class="agent-prompt" @submit.prevent="submit">
+            <label class="sr-only" for="agent-instruction">
+              描述你希望如何修改当前页面
+            </label>
+            <div class="agent-prompt__box">
+              <textarea
+                id="agent-instruction"
+                ref="instructionInput"
+                v-model="instruction"
+                rows="3"
+                maxlength="2000"
+                placeholder="描述你希望生成或修改的内容…"
+                @input="syncInstructionFromInput"
+                @keydown="handleInstructionKeydown"
+                @compositionstart="handleInstructionCompositionStart"
+                @compositionend="handleInstructionCompositionEnd"
+              ></textarea>
+              <div class="agent-prompt__footer">
+                <div class="agent-quick-prompts" aria-label="示例指令">
+                  <button
+                    v-for="prompt in quickPrompts"
+                    :key="prompt"
+                    type="button"
+                    @click="usePrompt(prompt)"
+                  >
+                    {{ prompt }}
+                  </button>
+                </div>
+                <button
+                  class="agent-run-button"
+                  type="submit"
+                  :disabled="!canRun"
+                >
+                  {{
+                    busy
+                      ? "正在处理"
+                      : preparingConversation
+                        ? "创建记录中"
+                        : "生成修改"
+                  }}
+                </button>
+              </div>
+            </div>
+            <p class="agent-prompt__hint">
+              <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd>
+              生成，修改会先预览再应用
+            </p>
+          </form>
+        </div>
+      </div>
+    </section>
   </aside>
 </template>

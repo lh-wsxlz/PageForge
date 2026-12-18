@@ -158,6 +158,65 @@ class FakeAgentModel:
         instruction = context.instruction.casefold()
         if any(
             word in instruction
+            for word in ("清空页面", "清空当前页面", "清空全部", "clear page")
+        ):
+            return AgentPlan(
+                intent="clearPage",
+                summary="清空当前页面的全部内容、状态、绑定和事件。",
+                target_node_id=context.page.root.id,
+                target_position="inside",
+                goal=context.instruction,
+                tasks=[
+                    AgentTaskSpec(
+                        id="clear-page",
+                        title="清空页面内容",
+                        objective=(
+                            "移除页面根节点下的全部组件，并清理页面状态、"
+                            "数据绑定和事件；保留页面名称和根容器。"
+                        ),
+                        target_node_ids=[context.page.root.id],
+                        acceptance_criteria=[
+                            "页面仅保留根容器",
+                            "页面状态、绑定和事件均已清空",
+                        ],
+                    )
+                ],
+            )
+        selected = (
+            _find_node(context.page.root, context.selected_node_id)
+            if context.selected_node_id
+            else None
+        )
+        if (
+            selected is not None
+            and selected.id != context.page.root.id
+            and any(
+                word in instruction
+                for word in ("删除选中", "删除组件", "删除节点", "remove node")
+            )
+        ):
+            return AgentPlan(
+                intent="removeSelected",
+                summary=f"删除选中的 {selected.display_name or selected.id} 节点。",
+                target_node_id=selected.id,
+                goal=context.instruction,
+                tasks=[
+                    AgentTaskSpec(
+                        id="remove-selected",
+                        title="删除选中节点",
+                        objective=(
+                            f"删除节点 {selected.id} 及其全部子节点，"
+                            "并清理关联的绑定和事件。"
+                        ),
+                        target_node_ids=[selected.id],
+                        acceptance_criteria=[
+                            f"节点 {selected.id} 不再存在于页面中",
+                        ],
+                    )
+                ],
+            )
+        if any(
+            word in instruction
             for word in ("校验脚本", "添加脚本", "validation script")
         ):
             return AgentPlan(
@@ -264,7 +323,8 @@ class FakeAgentModel:
             )
 
         raise AgentModelError(
-            "FakeAgentModel 只支持新增按钮、页面改名和登录页演示。"
+            "FakeAgentModel 只支持新增按钮、页面改名、删除节点、"
+            "清空页面和登录页演示。"
         )
 
     def execute_task(
@@ -418,6 +478,33 @@ class FakeAgentModel:
         context: AgentContext,
         plan: AgentPlan,
     ) -> PagePatch:
+        if plan.intent == "clearPage":
+            return PagePatch.model_validate(
+                {
+                    "patchVersion": 1,
+                    "baseRevision": context.base_revision,
+                    "summary": plan.summary,
+                    "operations": [{"op": "clearPageContent"}],
+                }
+            )
+
+        if plan.intent == "removeSelected":
+            if not plan.target_node_id:
+                raise AgentModelError("删除操作缺少目标节点。")
+            return PagePatch.model_validate(
+                {
+                    "patchVersion": 1,
+                    "baseRevision": context.base_revision,
+                    "summary": plan.summary,
+                    "operations": [
+                        {
+                            "op": "removeNode",
+                            "nodeId": plan.target_node_id,
+                        }
+                    ],
+                }
+            )
+
         if plan.intent == "createLoginPage":
             return self._login_page_patch(context, plan)
 

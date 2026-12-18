@@ -16,6 +16,7 @@ from app.schemas.agent import (
 class ModelUsageCapture:
     calls: list[AgentModelCall] = field(default_factory=list)
     sequence: int = 0
+    budget_start_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -142,7 +143,9 @@ def current_model_usage() -> AgentTokenUsage:
     capture = _capture.get()
     if capture is None:
         return AgentTokenUsage()
-    return summarize_model_usage(capture.calls)
+    # A resumed run keeps cumulative accounting for the UI and audit log,
+    # while each continuation gets a fresh guardrail budget segment.
+    return summarize_model_usage(capture.calls[capture.budget_start_index :])
 
 
 def _response_usage(

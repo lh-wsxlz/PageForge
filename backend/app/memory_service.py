@@ -131,6 +131,35 @@ class MemoryService:
                 )[: max(1, min(limit, 30))]
             return [_view(record) for record in selected]
 
+    def context_memories(
+        self,
+        project_id: str,
+        query: str,
+        limit: int = 8,
+    ) -> list[MemoryView]:
+        """Load durable preferences first, then task-relevant memories."""
+
+        safe_limit = max(1, min(limit, 30))
+        preferences = [
+            item
+            for item in self.list(project_id)
+            if item.kind == "preference"
+        ][: min(6, safe_limit)]
+        selected = list(preferences)
+        selected_ids = {item.id for item in selected}
+        for item in self.search(
+            project_id,
+            query,
+            limit=safe_limit,
+        ):
+            if item.id in selected_ids:
+                continue
+            selected.append(item)
+            selected_ids.add(item.id)
+            if len(selected) >= safe_limit:
+                break
+        return selected
+
     def list(self, project_id: str) -> list[MemoryView]:
         self.cleanup_expired(project_id)
         with self._database.sessions() as session:
@@ -442,6 +471,47 @@ class MemoryService:
                 importance=5,
                 source="agent",
             )
+
+    def record_feedback_preference(
+        self,
+        project_id: str,
+        *,
+        tags: list[str],
+        comment: str,
+        preference: str | None = None,
+    ) -> MemoryView:
+        labels = {
+            "roundness": "圆角",
+            "color": "配色",
+            "layout": "布局",
+            "typography": "排版",
+            "interaction": "交互",
+            "code": "代码",
+            "other": "其他",
+        }
+        supplied = (preference or "").strip()
+        detail = comment.strip()
+        tag_text = "、".join(
+            labels.get(tag, tag)
+            for tag in dict.fromkeys(tags)
+        )
+        if supplied:
+            content = supplied
+        else:
+            parts = []
+            if tag_text:
+                parts.append(f"重点关注{tag_text}")
+            if detail:
+                parts.append(detail)
+            reason = "；".join(parts)
+            content = f"用户设计要求：{reason}。后续页面设计应遵循此偏好。"
+        return self.remember(
+            project_id=project_id,
+            kind="preference",
+            content=content,
+            importance=5,
+            source="feedback",
+        )
 
     def _count_all(self, project_id: str) -> int:
         with self._database.sessions() as session:

@@ -1,5 +1,6 @@
 import type { DesignTokenAsset, PageDocument } from "@/types/page";
 import type {
+  ExportVerificationResult,
   PageSaveResult,
   PageVersionList,
   WorkspaceResponse,
@@ -109,4 +110,14 @@ export async function exportProject(
     blob: await response.blob(),
     filename: match?.[1] ?? "pageforge-export.zip",
   };
+}
+
+export async function verifyProjectExport(
+  page: PageDocument,
+): Promise<ExportVerificationResult> {
+  return requestJson<ExportVerificationResult>("/api/export/verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ page }),
+  });
 }

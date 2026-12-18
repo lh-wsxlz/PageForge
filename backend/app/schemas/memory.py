@@ -15,7 +15,7 @@ MemoryKind = Literal[
     "project_fact",
     "compressed",
 ]
-MemorySource = Literal["user", "agent"]
+MemorySource = Literal["user", "agent", "feedback"]
 
 
 class MemoryCreateRequest(ContractModel):

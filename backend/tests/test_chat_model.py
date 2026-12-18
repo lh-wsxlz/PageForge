@@ -25,6 +25,8 @@ from app.schemas.agent import (
     AgentTaskExecution,
     AgentTaskSpec,
 )
+from app.schemas.changeset import ComponentResourceDraft
+from app.schemas.component import ComponentFilePatch
 from app.schemas.page import PageDocument
 from app.services.component_registry import EXAMPLE_PAGE_PATH
 from app.services.page_patch import PagePatchApplier
@@ -114,6 +116,87 @@ def test_chat_adapter_uses_component_tools_and_submits_plan():
     )
     assert tool_result["role"] == "tool"
     assert "action.button" in tool_result["content"]
+
+
+def test_prompts_distinguish_existing_component_reuse_from_updates() -> None:
+    assert "Reusing an already published exact version does not belong" in (
+        chat_model.SYSTEM_PROMPT
+    )
+    assert "submit no draft of that kind" in (
+        chat_model.EXECUTOR_SYSTEM_PROMPT
+    )
+    assert "`draft:<key>` is a valid pre-confirmation reference" in (
+        chat_model.REVIEWER_SYSTEM_PROMPT
+    )
+
+
+def test_review_execution_data_exposes_verified_component_metadata() -> None:
+    draft = ComponentResourceDraft(
+        key="jump_game",
+        id="custom.jump-jump",
+        mode="update",
+        base_version="1.0.0",
+        summary="更新跳一跳游戏组件。",
+        name="JumpJump",
+        title="跳一跳",
+        files=[
+            ComponentFilePatch(
+                path="index.vue",
+                content="<template><canvas /></template>",
+            )
+        ],
+    )
+    execution = AgentTaskExecution(
+        task_id="task_jump",
+        summary="已提交游戏组件草稿。",
+        resource_drafts=[draft],
+    )
+
+    data = ChatModelAdapter._review_execution_data(execution)
+
+    summary = data["resourceDrafts"][0]
+    assert summary["gateVerified"] is True
+    assert summary["fileCount"] == 1
+    assert summary["filePaths"] == ["index.vue"]
+    assert summary["sourceChars"] > 0
+
+
+def test_chat_adapter_discards_invalid_submission_payload_before_retry():
+    context = load_context()
+    oversized_marker = "INVALID_COMPONENT_SOURCE_" * 300
+    completions = ScriptedCompletions(
+        [
+            tool_call(
+                "submit_plan",
+                {
+                    "intent": "createLoginPage",
+                    "summary": "无效计划",
+                    "unexpectedPayload": oversized_marker,
+                },
+                "invalid-plan",
+            ),
+            tool_call(
+                "submit_plan",
+                {
+                    "intent": "createLoginPage",
+                    "summary": "使用现有组件生成登录页。",
+                },
+                "valid-plan",
+            ),
+        ]
+    )
+    model = ChatModelAdapter("test-model", completions)
+
+    plan = model.plan(context)
+
+    assert plan.summary == "使用现有组件生成登录页。"
+    assert len(completions.requests) == 2
+    retry_messages = json.dumps(
+        completions.requests[1]["messages"],
+        ensure_ascii=False,
+    )
+    assert oversized_marker not in retry_messages
+    assert "Submission schema validation failed" in retry_messages
 
 
 def test_chat_adapter_records_token_usage_for_each_model_request():
@@ -616,6 +699,180 @@ def test_create_agent_model_reads_standard_openai_environment(monkeypatch):
         "compatible-mode/v1"
     )
     assert captured["api_key"] == "test-key"
+
+
+def test_http_client_streams_and_assembles_tool_call_deltas() -> None:
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen_payloads.append(payload)
+        events = [
+            {
+                "id": "chat_stream_1",
+                "model": "stream-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_task_execution",
+                                        "arguments": '{"taskId":"t1",',
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "chat_stream_1",
+                "model": "stream-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "function": {
+                                        "arguments": (
+                                            '"status":"completed",'
+                                            '"summary":"done"}'
+                                        )
+                                    },
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            },
+            {
+                "id": "chat_stream_1",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 30,
+                    "total_tokens": 150,
+                },
+            },
+        ]
+        body = "".join(
+            f"data: {json.dumps(event)}\n\n" for event in events
+        ) + "data: [DONE]\n\n"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=body.encode("utf-8"),
+        )
+
+    http_client = chat_model.HttpChatCompletionClient(
+        "https://example.test/v1",
+        "test-key",
+        30,
+    )
+    http_client._client = httpx.Client(
+        transport=httpx.MockTransport(handler)
+    )
+
+    response = http_client.complete({"model": "stream-model", "messages": []})
+
+    tool_call = response["choices"][0]["message"]["tool_calls"][0]
+    assert seen_payloads[0]["stream"] is True
+    assert seen_payloads[0]["stream_options"] == {
+        "include_usage": True
+    }
+    assert tool_call["id"] == "call_1"
+    assert tool_call["function"]["name"] == "submit_task_execution"
+    assert json.loads(tool_call["function"]["arguments"]) == {
+        "taskId": "t1",
+        "status": "completed",
+        "summary": "done",
+    }
+    assert response["usage"]["total_tokens"] == 150
+
+
+def test_http_client_accepts_non_streaming_json_response() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "兼容响应",
+                        }
+                    }
+                ]
+            },
+        )
+
+    http_client = chat_model.HttpChatCompletionClient(
+        "https://example.test/v1",
+        "test-key",
+        30,
+    )
+    http_client._client = httpx.Client(
+        transport=httpx.MockTransport(handler)
+    )
+
+    response = http_client.complete({"model": "test", "messages": []})
+
+    assert response["choices"][0]["message"]["content"] == "兼容响应"
+
+
+def test_http_client_falls_back_when_stream_options_are_unsupported() -> None:
+    payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        payloads.append(payload)
+        if "stream_options" in payload:
+            return httpx.Response(
+                400,
+                headers={"content-type": "application/json"},
+                json={
+                    "error": {
+                        "code": "invalid_parameter",
+                        "message": "unknown stream_options",
+                    }
+                },
+            )
+        body = (
+            'data: {"choices":[{"delta":{"content":"ok"},'
+            '"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=body.encode("utf-8"),
+        )
+
+    http_client = chat_model.HttpChatCompletionClient(
+        "https://example.test/v1",
+        "test-key",
+        30,
+    )
+    http_client._client = httpx.Client(
+        transport=httpx.MockTransport(handler)
+    )
+
+    response = http_client.complete({"model": "test", "messages": []})
+
+    assert response["choices"][0]["message"]["content"] == "ok"
+    assert len(payloads) == 2
+    assert "stream_options" not in payloads[1]
+    assert payloads[1]["stream"] is True
 
 
 def test_provider_error_message_is_preserved_without_response_body_dump():

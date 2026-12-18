@@ -9,8 +9,10 @@ from sqlalchemy.orm import Session
 
 from app.database import (
     AgentCheckpointRecord,
+    AgentConversationRecord,
     AgentAuditRecord,
     AgentEvaluationReportRecord,
+    AgentMessageRecord,
     AgentRunRecord,
     ComponentFileRecord,
     ComponentVersionRecord,
@@ -21,6 +23,8 @@ from app.database import (
     PageVersionRecord,
     PresetAssetRecord,
     ProjectRecord,
+    ReusableModuleRecord,
+    utcnow,
 )
 from app.schemas.integration import (
     ApiOperationSpec,
@@ -39,6 +43,13 @@ from app.schemas.changeset import (
 )
 from app.schemas.audit import AgentAuditEvent
 from app.schemas.agent import AgentEvaluationReportView
+from app.schemas.module import (
+    ReusableModuleAsset,
+    ReusableModuleCandidate,
+    ReusableModuleSummary,
+    ReusableModuleUpdateRequest,
+)
+from app.schemas.page import BehaviorSpec
 from app.schemas.page import PageDocument, ValidationIssue
 from app.schemas.workspace import (
     ComponentPresetAsset,
@@ -335,6 +346,190 @@ class WorkspaceRepository:
                 )
             session.commit()
         return tokens
+
+    def save_reusable_module(
+        self,
+        candidate: ReusableModuleCandidate,
+        *,
+        source_page_id: str | None = None,
+        source_run_id: str | None = None,
+    ) -> tuple[ReusableModuleAsset, bool]:
+        definition = {
+            "root": candidate.root.model_dump(
+                mode="json",
+                by_alias=True,
+                exclude_none=True,
+            ),
+            "behaviors": candidate.behaviors.model_dump(
+                mode="json",
+                by_alias=True,
+                exclude_none=True,
+            ),
+        }
+        with self._database.sessions() as session:
+            record = session.scalar(
+                select(ReusableModuleRecord).where(
+                    ReusableModuleRecord.module_id == candidate.module_id,
+                    ReusableModuleRecord.version == candidate.version,
+                )
+            )
+            created = record is None
+            if record is None:
+                record = ReusableModuleRecord(
+                    module_id=candidate.module_id,
+                    version=candidate.version,
+                    title=candidate.title,
+                    description=candidate.description,
+                    category=candidate.category,
+                    tags=list(candidate.tags),
+                    definition=definition,
+                    enabled=True,
+                    node_count=candidate.node_count,
+                    estimated_tokens=candidate.estimated_tokens,
+                    source_page_id=source_page_id,
+                    source_run_id=source_run_id,
+                    usage_count=0,
+                )
+                session.add(record)
+            else:
+                record.enabled = True
+                if not record.source_page_id:
+                    record.source_page_id = source_page_id
+                if not record.source_run_id:
+                    record.source_run_id = source_run_id
+            session.commit()
+            return _module_asset(record), created
+
+    def list_reusable_modules(
+        self,
+        *,
+        include_disabled: bool = False,
+    ) -> list[ReusableModuleAsset]:
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(ReusableModuleRecord).order_by(
+                    ReusableModuleRecord.module_id,
+                    ReusableModuleRecord.id.desc(),
+                )
+            ).all()
+        latest: dict[str, ReusableModuleRecord] = {}
+        for record in records:
+            latest.setdefault(record.module_id, record)
+        return [
+            _module_asset(record)
+            for record in latest.values()
+            if include_disabled or record.enabled
+        ]
+
+    def list_reusable_module_summaries(
+        self,
+        *,
+        include_disabled: bool = False,
+    ) -> list[ReusableModuleSummary]:
+        return [
+            ReusableModuleSummary(
+                id=item.id,
+                version=item.version,
+                title=item.title,
+                description=item.description,
+                category=item.category,
+                tags=item.tags,
+                enabled=item.enabled,
+                node_count=item.node_count,
+                estimated_tokens=item.estimated_tokens,
+                usage_count=item.usage_count,
+                source_page_id=item.source_page_id,
+                source_run_id=item.source_run_id,
+                updated_at=item.updated_at,
+            )
+            for item in self.list_reusable_modules(
+                include_disabled=include_disabled
+            )
+        ]
+
+    def get_reusable_module(
+        self,
+        module_id: str,
+        version: str | None = None,
+        *,
+        include_disabled: bool = False,
+    ) -> ReusableModuleAsset | None:
+        with self._database.sessions() as session:
+            query = select(ReusableModuleRecord).where(
+                ReusableModuleRecord.module_id == module_id
+            )
+            if version:
+                query = query.where(
+                    ReusableModuleRecord.version == version
+                )
+            query = query.order_by(ReusableModuleRecord.id.desc())
+            records = session.scalars(query).all()
+        record = next(
+            (
+                item
+                for item in records
+                if include_disabled or item.enabled
+            ),
+            None,
+        )
+        return _module_asset(record) if record else None
+
+    def update_reusable_module(
+        self,
+        module_id: str,
+        request: ReusableModuleUpdateRequest,
+    ) -> ReusableModuleAsset | None:
+        with self._database.sessions() as session:
+            record = session.scalar(
+                select(ReusableModuleRecord)
+                .where(ReusableModuleRecord.module_id == module_id)
+                .order_by(ReusableModuleRecord.id.desc())
+            )
+            if record is None:
+                return None
+            changes = request.model_dump(exclude_unset=True)
+            if changes.get("title") is not None:
+                record.title = str(changes["title"])
+            if changes.get("description") is not None:
+                record.description = str(changes["description"])
+            if changes.get("tags") is not None:
+                record.tags = list(changes["tags"])
+            if changes.get("enabled") is not None:
+                record.enabled = bool(changes["enabled"])
+            session.commit()
+            return _module_asset(record)
+
+    def delete_reusable_module(self, module_id: str) -> bool:
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(ReusableModuleRecord).where(
+                    ReusableModuleRecord.module_id == module_id
+                )
+            ).all()
+            if not records:
+                return False
+            for record in records:
+                session.delete(record)
+            session.commit()
+            return True
+
+    def increment_module_usage(
+        self,
+        module_versions: list[tuple[str, str]],
+    ) -> None:
+        if not module_versions:
+            return
+        with self._database.sessions() as session:
+            for module_id, version in module_versions:
+                record = session.scalar(
+                    select(ReusableModuleRecord).where(
+                        ReusableModuleRecord.module_id == module_id,
+                        ReusableModuleRecord.version == version,
+                    )
+                )
+                if record is not None:
+                    record.usage_count += 1
+            session.commit()
 
     def save_component_version(
         self,
@@ -985,6 +1180,45 @@ class WorkspaceRepository:
                 record.error = error
             session.commit()
 
+    def claim_run_resume(
+        self,
+        run_id: str,
+        allowed_statuses: set[str],
+    ) -> bool:
+        with self._database.sessions() as session:
+            record = session.scalar(
+                select(AgentRunRecord)
+                .where(AgentRunRecord.id == run_id)
+                .with_for_update()
+            )
+            if (
+                record is None
+                or record.status not in allowed_statuses
+            ):
+                return False
+            record.status = "running"
+            record.result = None
+            record.error = None
+            session.commit()
+            return True
+
+    def update_run_apply_artifacts(
+        self,
+        run_id: str,
+        *,
+        reuse_candidates: list[dict[str, Any]],
+        used_assets: list[dict[str, Any]],
+    ) -> None:
+        with self._database.sessions() as session:
+            record = session.get(AgentRunRecord, run_id)
+            if record is None or not isinstance(record.result, dict):
+                return
+            result = dict(record.result)
+            result["reuseCandidates"] = reuse_candidates
+            result["usedAssets"] = used_assets
+            record.result = result
+            session.commit()
+
     def save_run_checkpoint(
         self,
         run_id: str,
@@ -1061,6 +1295,217 @@ class WorkspaceRepository:
                 }
                 for item in records
             ]
+
+    def create_conversation(
+        self,
+        *,
+        page_id: str | None = None,
+        title: str = "新对话",
+    ) -> dict[str, Any]:
+        conversation_id = f"conv_{uuid4().hex}"
+        normalized_title = title.strip()[:160] or "新对话"
+        with self._database.sessions() as session:
+            record = AgentConversationRecord(
+                id=conversation_id,
+                page_id=page_id,
+                title=normalized_title,
+            )
+            session.add(record)
+            session.commit()
+            return {
+                "id": record.id,
+                "page_id": record.page_id,
+                "title": record.title,
+                "created_at": record.created_at.isoformat(),
+                "updated_at": record.updated_at.isoformat(),
+            }
+
+    def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._database.sessions() as session:
+            records = session.scalars(
+                select(AgentConversationRecord)
+                .order_by(AgentConversationRecord.updated_at.desc())
+                .limit(max(1, min(limit, 100)))
+            ).all()
+            result: list[dict[str, Any]] = []
+            for record in records:
+                messages = session.scalars(
+                    select(AgentMessageRecord)
+                    .where(
+                        AgentMessageRecord.conversation_id == record.id
+                    )
+                    .order_by(AgentMessageRecord.id.desc())
+                    .limit(1)
+                ).all()
+                count = session.scalar(
+                    select(func.count())
+                    .select_from(AgentMessageRecord)
+                    .where(
+                        AgentMessageRecord.conversation_id == record.id
+                    )
+                )
+                last_message = messages[0].content if messages else ""
+                result.append(
+                    {
+                        "id": record.id,
+                        "page_id": record.page_id,
+                        "title": record.title,
+                        "last_message": last_message[:180],
+                        "message_count": int(count or 0),
+                        "created_at": record.created_at.isoformat(),
+                        "updated_at": record.updated_at.isoformat(),
+                    }
+                )
+            return result
+
+    def get_conversation(
+        self,
+        conversation_id: str,
+    ) -> dict[str, Any] | None:
+        with self._database.sessions() as session:
+            record = session.get(AgentConversationRecord, conversation_id)
+            if record is None:
+                return None
+            messages = session.scalars(
+                select(AgentMessageRecord)
+                .where(
+                    AgentMessageRecord.conversation_id == conversation_id
+                )
+                .order_by(AgentMessageRecord.id.asc())
+            ).all()
+            return {
+                "id": record.id,
+                "page_id": record.page_id,
+                "title": record.title,
+                "created_at": record.created_at.isoformat(),
+                "updated_at": record.updated_at.isoformat(),
+                "messages": [
+                    {
+                        "id": item.id,
+                        "conversation_id": item.conversation_id,
+                        "role": item.role,
+                        "content": item.content,
+                        "status": item.status,
+                        "run_id": item.run_id,
+                        "created_at": item.created_at.isoformat(),
+                    }
+                    for item in messages
+                ],
+            }
+
+    def rename_conversation(
+        self,
+        conversation_id: str,
+        title: str,
+    ) -> dict[str, Any] | None:
+        normalized = title.strip()[:160]
+        if not normalized:
+            return None
+        with self._database.sessions() as session:
+            record = session.get(AgentConversationRecord, conversation_id)
+            if record is None:
+                return None
+            record.title = normalized
+            session.commit()
+            return {
+                "id": record.id,
+                "page_id": record.page_id,
+                "title": record.title,
+                "created_at": record.created_at.isoformat(),
+                "updated_at": record.updated_at.isoformat(),
+            }
+
+    def delete_conversation(self, conversation_id: str) -> bool:
+        with self._database.sessions() as session:
+            record = session.get(AgentConversationRecord, conversation_id)
+            if record is None:
+                return False
+            session.execute(
+                delete(AgentMessageRecord).where(
+                    AgentMessageRecord.conversation_id == conversation_id
+                )
+            )
+            session.delete(record)
+            session.commit()
+            return True
+
+    def append_conversation_message(
+        self,
+        conversation_id: str,
+        *,
+        role: str,
+        content: str,
+        run_id: str | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any] | None:
+        normalized_content = content.strip()
+        if not normalized_content:
+            normalized_content = "（空）"
+        with self._database.sessions() as session:
+            conversation = session.get(
+                AgentConversationRecord,
+                conversation_id,
+            )
+            if conversation is None:
+                return None
+            message = None
+            if run_id is not None:
+                message = session.scalar(
+                    select(AgentMessageRecord).where(
+                        AgentMessageRecord.run_id == run_id,
+                        AgentMessageRecord.role == role,
+                    )
+                )
+            if message is None:
+                message = AgentMessageRecord(
+                    conversation_id=conversation_id,
+                    run_id=run_id,
+                    role=role,
+                    content=normalized_content,
+                    status=status,
+                )
+                session.add(message)
+            else:
+                message.content = normalized_content
+                message.status = status
+            conversation.updated_at = utcnow()
+            session.commit()
+            return {
+                "id": message.id,
+                "conversation_id": message.conversation_id,
+                "role": message.role,
+                "content": message.content,
+                "status": message.status,
+                "run_id": message.run_id,
+                "created_at": message.created_at.isoformat(),
+            }
+
+    def update_run_message_status(self, run_id: str, status: str) -> None:
+        with self._database.sessions() as session:
+            messages = session.scalars(
+                select(AgentMessageRecord).where(
+                    AgentMessageRecord.run_id == run_id,
+                    AgentMessageRecord.role == "assistant",
+                )
+            ).all()
+            for message in messages:
+                message.status = status
+            session.commit()
+
+    def set_conversation_title_if_default(
+        self,
+        conversation_id: str,
+        instruction: str,
+    ) -> None:
+        title = " ".join(instruction.split())[:60]
+        if not title:
+            return
+        with self._database.sessions() as session:
+            record = session.get(AgentConversationRecord, conversation_id)
+            if record is None or record.title != "新对话":
+                return
+            record.title = title
+            session.commit()
 
     def append_audit_event(
         self,
@@ -1275,6 +1720,30 @@ def _evaluation_view(
         mode=record.mode,
         report=record.report,
         created_at=record.created_at,
+    )
+
+
+def _module_asset(record: ReusableModuleRecord) -> ReusableModuleAsset:
+    definition = record.definition or {}
+    return ReusableModuleAsset(
+        id=record.module_id,
+        version=record.version,
+        title=record.title,
+        description=record.description,
+        category=record.category,
+        tags=list(record.tags or []),
+        enabled=record.enabled,
+        root=definition["root"],
+        behaviors=BehaviorSpec.model_validate(
+            definition.get("behaviors") or {}
+        ),
+        node_count=record.node_count,
+        estimated_tokens=record.estimated_tokens,
+        source_page_id=record.source_page_id,
+        source_run_id=record.source_run_id,
+        usage_count=record.usage_count,
+        created_at=record.created_at,
+        updated_at=record.updated_at,
     )
 
 

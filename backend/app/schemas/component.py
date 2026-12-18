@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from app.schemas.page import ContractModel
 
@@ -37,9 +37,46 @@ class CustomComponentManifest(ContractModel):
     entry_file: str = "index.vue"
 
 
+class ComponentTextEdit(ContractModel):
+    find: str = Field(
+        min_length=1,
+        max_length=40_000,
+        description=(
+            "Exact existing text. Include enough context to match once."
+        ),
+    )
+    replace: str = Field(
+        default="",
+        max_length=40_000,
+        description="Replacement text; an empty string deletes the match.",
+    )
+    replace_all: bool = Field(
+        default=False,
+        description=(
+            "Set true only when every occurrence should be replaced; "
+            "otherwise more than one match is rejected."
+        ),
+    )
+
+
 class ComponentFilePatch(ContractModel):
     path: str = Field(min_length=1, max_length=220)
-    content: str = Field(max_length=200_000)
+    content: str | None = Field(
+        default=None,
+        max_length=200_000,
+        description=(
+            "Complete file content. Use for new files or broad rewrites; "
+            "existing components should normally use edits."
+        ),
+    )
+    edits: list[ComponentTextEdit] = Field(
+        default_factory=list,
+        max_length=50,
+        description=(
+            "Localized exact find/replace operations applied to the "
+            "component version named by baseVersion."
+        ),
+    )
 
     @field_validator("path")
     @classmethod
@@ -56,6 +93,17 @@ class ComponentFilePatch(ContractModel):
                 "Component files must be relative .vue, .css, or .ts paths."
             )
         return normalized
+
+    @model_validator(mode="after")
+    def validate_write_mode(self) -> "ComponentFilePatch":
+        has_content = self.content is not None
+        has_edits = bool(self.edits)
+        if has_content == has_edits:
+            raise ValueError(
+                "A component file patch must provide either full content "
+                "or one or more text edits."
+            )
+        return self
 
 
 class CodePatchRequest(ContractModel):
