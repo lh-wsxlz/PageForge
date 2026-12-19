@@ -61,6 +61,7 @@ import { usePageRuntime } from "@/runtime/usePageRuntime";
 import type {
   AgentAssetSummary,
   AgentRunResult,
+  AgentTraceStep,
 } from "@/types/agent";
 import type { CustomComponentManifest } from "@/types/component";
 import type { ReusableModuleCandidate } from "@/types/module";
@@ -154,6 +155,7 @@ const agentHistoryRevision = ref(0);
 const agentReuseCandidates = ref<ReusableModuleCandidate[]>([]);
 const agentUsedAssets = ref<AgentAssetSummary[]>([]);
 const agentArtifactRunId = ref<string | null>(null);
+const agentLiveTraces = ref<AgentTraceStep[]>([]);
 const agentApplyingPage = ref(false);
 const serverVersions = ref<PageVersionItem[]>([]);
 const serverVersionsLoading = ref(false);
@@ -945,6 +947,13 @@ function setViewMode(mode: "edit" | "run" | "schema"): void {
   viewMode.value = mode;
 }
 
+function recordAgentTrace(trace: AgentTraceStep): void {
+  agentLiveTraces.value = [
+    ...agentLiveTraces.value.slice(-11),
+    trace,
+  ];
+}
+
 async function runAgent(
   instruction: string,
   conversationId?: string,
@@ -960,6 +969,13 @@ async function runAgent(
   agentArtifactRunId.value = null;
   agentRunId.value = null;
   agentHistoryReadonly.value = false;
+  agentLiveTraces.value = [
+    {
+      node: "prepare_run",
+      status: "running",
+      message: "正在保存当前页面并准备 Agent 运行上下文。",
+    },
+  ];
   try {
     const removedReferences = repairPageBehaviors();
     if (removedReferences > 0) {
@@ -980,7 +996,7 @@ async function runAgent(
         if (event.event === "run") {
           agentRunId.value = event.data.runId;
         } else if (event.event === "trace") {
-          console.info("[PageForge Agent]", event.data);
+          recordAgentTrace(event.data);
         }
       },
       conversationId,
@@ -1009,6 +1025,13 @@ async function resumeRunningAgent(runId: string): Promise<void> {
   agentNotice.value = "正在从检查点继续上次运行…";
   agentResult.value = null;
   agentHistoryReadonly.value = false;
+  agentLiveTraces.value = [
+    {
+      node: "resume_run",
+      status: "running",
+      message: "正在读取检查点并恢复上次运行。",
+    },
+  ];
   try {
     if (cloudSaveTimer !== undefined) {
       window.clearTimeout(cloudSaveTimer);
@@ -1024,7 +1047,7 @@ async function resumeRunningAgent(runId: string): Promise<void> {
         if (event.event === "run") {
           agentRunId.value = event.data.runId;
         } else if (event.event === "trace") {
-          console.info("[PageForge Agent]", event.data);
+          recordAgentTrace(event.data);
         }
       },
     );
@@ -1110,6 +1133,7 @@ function resetAgentResult(): void {
   agentRunId.value = null;
   agentHistoryReadonly.value = false;
   agentPauseRequested.value = false;
+  agentLiveTraces.value = [];
 }
 
 async function cancelRunningAgent(): Promise<void> {
@@ -1390,6 +1414,7 @@ watch(
         :reuse-candidates="agentReuseCandidates"
         :used-assets="agentUsedAssets"
         :candidate-run-id="agentArtifactRunId"
+        :live-traces="agentLiveTraces"
         @run="runAgent"
         @resume="resumeRunningAgent"
         @clarify="answerAgentClarification"

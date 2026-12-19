@@ -5948,6 +5948,199 @@ input:focus-visible {
   cursor: wait;
 }
 
+.studio .agent-progress {
+  align-items: start;
+  padding: 13px 14px;
+}
+
+.studio .agent-progress > span {
+  margin-top: 3px;
+}
+
+.studio .agent-progress__content {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.studio .agent-progress__heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.studio .agent-progress__heading > div {
+  min-width: 0;
+}
+
+.studio .agent-progress__eyebrow {
+  display: block;
+  margin-bottom: 2px;
+  color: #3658b6;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.studio .agent-progress__heading p {
+  margin: 0;
+}
+
+.studio .agent-progress__heading strong {
+  display: block;
+  color: #1d2d4e;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.studio .agent-progress__elapsed {
+  flex: none;
+  padding: 2px 5px;
+  color: #53627d;
+  background: rgba(255, 255, 255, 0.7);
+  border: 1px solid #cbd7f1;
+  border-radius: 4px;
+  font: 9px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.studio .agent-progress p.agent-progress__detail {
+  margin: 0;
+  color: #566681;
+  font-size: 10px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.studio .agent-progress__steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.studio .agent-progress__step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  color: #818ca0;
+  background: rgba(255, 255, 255, 0.55);
+  border: 1px solid #cfdaee;
+  border-radius: 5px;
+  font-size: 8.5px;
+  line-height: 1;
+}
+
+.studio .agent-progress__step::before {
+  width: 5px;
+  height: 5px;
+  content: "";
+  background: #b3bed0;
+  border-radius: 50%;
+}
+
+.studio .agent-progress__step--done {
+  color: #3e609f;
+  background: #fff;
+}
+
+.studio .agent-progress__step--done::before {
+  background: #6f91d0;
+}
+
+.studio .agent-progress__step--current {
+  color: #fff;
+  background: #2f5fc3;
+  border-color: #2f5fc3;
+  font-weight: 700;
+}
+
+.studio .agent-progress__step--current::before {
+  background: #fff;
+}
+
+.studio .agent-progress__history {
+  padding-top: 7px;
+  border-top: 1px solid rgba(105, 128, 178, 0.2);
+}
+
+.studio .agent-progress__history summary {
+  color: #465b85;
+  cursor: pointer;
+  font-size: 9px;
+  font-weight: 700;
+  list-style: none;
+  user-select: none;
+}
+
+.studio .agent-progress__history summary::-webkit-details-marker {
+  display: none;
+}
+
+.studio .agent-progress__history summary::after {
+  float: right;
+  color: #71809a;
+  content: "展开";
+  font-weight: 500;
+}
+
+.studio .agent-progress__history[open] summary::after {
+  content: "收起";
+}
+
+.studio .agent-progress__history ol {
+  display: grid;
+  gap: 5px;
+  max-height: 84px;
+  margin: 7px 0 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.studio .agent-progress__history li {
+  display: grid;
+  grid-template-columns: 5px minmax(0, 1fr);
+  gap: 6px;
+  align-items: start;
+}
+
+.studio .agent-progress__history li > span {
+  width: 5px;
+  height: 5px;
+  margin-top: 4px;
+  background: #7895dd;
+  border-radius: 50%;
+}
+
+.studio .agent-progress__history li.is-error > span {
+  background: #c25d4c;
+}
+
+.studio .agent-progress__history li p {
+  margin: 0;
+  color: #64718a;
+  font-size: 9px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.studio .agent-progress__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.studio .agent-progress__actions .agent-cancel-button {
+  margin-top: 0;
+}
+
 .studio .agent-clarification {
   gap: 10px;
   margin: 0 0 14px;

@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+} from "vue";
 
 import {
   createAgentConversation,
@@ -20,6 +27,7 @@ import type {
   AgentFeedbackTag,
   AgentModelCall,
   AgentRunResult,
+  AgentTraceStep,
   ChangeSetResourcePreview,
   NodeChange,
 } from "@/types/agent";
@@ -39,6 +47,7 @@ const props = defineProps<{
   reuseCandidates?: ReusableModuleCandidate[];
   usedAssets?: AgentAssetSummary[];
   candidateRunId?: string | null;
+  liveTraces?: AgentTraceStep[];
 }>();
 
 const emit = defineEmits<{
@@ -95,6 +104,220 @@ const quickPrompts = [
   "把页面改名为订单中心",
   "用现有组件做一个登录页面",
 ];
+
+type LiveStageIndex = 0 | 1 | 2 | 3;
+
+interface LiveStatusView {
+  stage: LiveStageIndex;
+  eyebrow: string;
+  title: string;
+  detail: string;
+}
+
+const liveStageNames = ["规划", "执行", "校验", "审查"] as const;
+const elapsedSeconds = ref(0);
+let elapsedTimer: number | undefined;
+
+const recentLiveTraces = computed(() =>
+  [...(props.liveTraces ?? [])].reverse().slice(0, 4),
+);
+
+const elapsedLabel = computed(() => {
+  const minutes = Math.floor(elapsedSeconds.value / 60);
+  const seconds = elapsedSeconds.value % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+});
+
+const liveStatus = computed<LiveStatusView>(() => {
+  const traces = props.liveTraces ?? [];
+  const current = describeLiveTrace(traces[traces.length - 1]);
+  if (props.pausing) {
+    return {
+      ...current,
+      eyebrow: "暂停",
+      title: "正在等待安全点暂停",
+      detail: "未提交的当前步骤会被丢弃，已完成任务和检查点会保留。",
+    };
+  }
+  return current;
+});
+
+const liveStageItems = computed(() =>
+  liveStageNames.map((label, index) => ({
+    label,
+    status:
+      index < liveStatus.value.stage
+        ? "done"
+        : index === liveStatus.value.stage
+          ? "current"
+          : "pending",
+  })),
+);
+
+function compactLiveMessage(message: string, limit = 130): string {
+  const normalized = message.replace(/\s+/g, " ").trim();
+  if (normalized.length <= limit) {
+    return normalized;
+  }
+  return `${normalized.slice(0, limit - 1)}…`;
+}
+
+function describeLiveTrace(trace?: AgentTraceStep): LiveStatusView {
+  if (!trace) {
+    return {
+      stage: 0,
+      eyebrow: "规划",
+      title: "正在理解需求",
+      detail: "Planner 正在拆解任务并确定执行顺序。",
+    };
+  }
+
+  const message = compactLiveMessage(trace.message);
+  switch (trace.node) {
+    case "prepare_run":
+      return {
+        stage: 0,
+        eyebrow: "准备",
+        title: "正在准备 Agent 上下文",
+        detail: message,
+      };
+    case "resume_run":
+      return {
+        stage: 0,
+        eyebrow: "恢复",
+        title: "正在从检查点恢复执行",
+        detail: message,
+      };
+    case "normalize_request":
+    case "build_context":
+      return {
+        stage: 0,
+        eyebrow: "规划",
+        title: "正在加载页面与组件资源",
+        detail: message,
+      };
+    case "retrieve_assets":
+      return {
+        stage: 0,
+        eyebrow: "规划",
+        title: "正在生成任务计划",
+        detail: "Planner 正在拆分任务并确定依赖关系。",
+      };
+    case "plan_tasks":
+      return {
+        stage: 0,
+        eyebrow: "规划",
+        title: "正在校验执行计划",
+        detail: message,
+      };
+    case "validate_execution_plan":
+      return {
+        stage: 1,
+        eyebrow: "执行",
+        title: "正在选择下一项任务",
+        detail: message,
+      };
+    case "select_task": {
+      const taskMatch = trace.message.match(
+        /^开始任务[“"](.+?)[”"]（第\s*(\d+)\s*次尝试）/,
+      );
+      if (taskMatch) {
+        return {
+          stage: 1,
+          eyebrow: "执行",
+          title: `正在执行：${taskMatch[1]}`,
+          detail: `第 ${taskMatch[2]} 次尝试`,
+        };
+      }
+      if (trace.message.includes("所有任务均已处理")) {
+        return {
+          stage: 3,
+          eyebrow: "最终校验",
+          title: "正在生成最终修改预览",
+          detail: "整理累计 Patch、Diff 与资源版本。",
+        };
+      }
+      return {
+        stage: 1,
+        eyebrow: "执行",
+        title: "正在推进任务",
+        detail: message,
+      };
+    }
+    case "execute_task":
+      return {
+        stage: 2,
+        eyebrow: "校验",
+        title: "正在校验修改结果",
+        detail: "检查 Patch、页面语义、组件版本和事件引用。",
+      };
+    case "deterministic_gate":
+      if (trace.status === "error") {
+        return {
+          stage: 1,
+          eyebrow: "返工",
+          title: "正在处理校验反馈",
+          detail: message,
+        };
+      }
+      return {
+        stage: 3,
+        eyebrow: "审查",
+        title: "正在审查任务结果",
+        detail: "Reviewer 正在检查验收条件与用户偏好。",
+      };
+    case "review_task":
+      if (trace.status === "error") {
+        return {
+          stage: 1,
+          eyebrow: "返工",
+          title: "正在处理审查意见",
+          detail: message,
+        };
+      }
+      return {
+        stage: 3,
+        eyebrow: "审查",
+        title: "正在更新工作副本",
+        detail: "将已通过的任务结果写入本次运行的工作副本。",
+      };
+    case "apply_review_decision":
+      return {
+        stage: 1,
+        eyebrow: "协调",
+        title: "正在推进下一项任务",
+        detail: message,
+      };
+    case "replan_tasks":
+      return {
+        stage: 0,
+        eyebrow: "重规划",
+        title: "正在重新规划剩余任务",
+        detail: message,
+      };
+    case "final_validation":
+      return {
+        stage: 3,
+        eyebrow: "最终校验",
+        title: "正在整理修改预览",
+        detail: "最终页面校验完成后会交由你确认应用。",
+      };
+    default:
+      return {
+        stage: 1,
+        eyebrow: "执行",
+        title: "Agent 正在处理",
+        detail: message,
+      };
+  }
+}
+
+function stopElapsedTimer(): void {
+  if (elapsedTimer !== undefined && typeof window !== "undefined") {
+    window.clearInterval(elapsedTimer);
+  }
+  elapsedTimer = undefined;
+}
 
 const status = computed(() => {
   if (props.busy) {
@@ -448,9 +671,28 @@ watch(
   },
 );
 
+watch(
+  () => props.busy,
+  (busy) => {
+    stopElapsedTimer();
+    elapsedSeconds.value = 0;
+    if (!busy || typeof window === "undefined") {
+      return;
+    }
+    const startedAt = Date.now();
+    elapsedTimer = window.setInterval(() => {
+      elapsedSeconds.value = Math.floor(
+        (Date.now() - startedAt) / 1000,
+      );
+    }, 1000);
+  },
+  { immediate: true },
+);
+
 onMounted(() => {
   void loadConversations();
 });
+onBeforeUnmount(stopElapsedTimer);
 
 const canRun = computed(
   () =>
@@ -1253,27 +1495,74 @@ async function saveCandidate(
           class="agent-progress"
           role="status"
           aria-live="polite"
+          aria-atomic="true"
         >
           <span></span>
           <div class="agent-progress__content">
-            <p>Agent 正在处理页面，执行过程已写入日志。</p>
-            <button
-              v-if="canCancel"
-              class="agent-cancel-button"
-              type="button"
-              :disabled="pausing"
-              @click="emit('cancel')"
+            <div class="agent-progress__heading">
+              <div>
+                <span class="agent-progress__eyebrow">
+                  {{ liveStatus.eyebrow }}
+                </span>
+                <p>
+                  <strong>{{ liveStatus.title }}</strong>
+                </p>
+              </div>
+              <time class="agent-progress__elapsed">
+                {{ elapsedLabel }}
+              </time>
+            </div>
+
+            <p class="agent-progress__detail">
+              {{ liveStatus.detail }}
+            </p>
+
+            <div class="agent-progress__steps" aria-label="Agent 运行阶段">
+              <span
+                v-for="stage in liveStageItems"
+                :key="stage.label"
+                class="agent-progress__step"
+                :class="`agent-progress__step--${stage.status}`"
+              >
+                {{ stage.label }}
+              </span>
+            </div>
+
+            <details
+              v-if="recentLiveTraces.length"
+              class="agent-progress__history"
             >
-              {{ pausing ? "正在暂停..." : "暂停运行" }}
-            </button>
-            <button
-              v-if="canCancel && instruction.trim()"
-              class="agent-cancel-button"
-              type="button"
-              @click="sendAmendment"
-            >
-              追加要求并重规划
-            </button>
+              <summary>最近步骤</summary>
+              <ol>
+                <li
+                  v-for="(step, index) in recentLiveTraces"
+                  :key="`${step.node}-${index}`"
+                  :class="{ 'is-error': step.status === 'error' }"
+                >
+                  <span aria-hidden="true"></span>
+                  <p>{{ compactLiveMessage(step.message, 110) }}</p>
+                </li>
+              </ol>
+            </details>
+
+            <div v-if="canCancel" class="agent-progress__actions">
+              <button
+                class="agent-cancel-button"
+                type="button"
+                :disabled="pausing"
+                @click="emit('cancel')"
+              >
+                {{ pausing ? "正在暂停..." : "暂停运行" }}
+              </button>
+              <button
+                v-if="instruction.trim()"
+                class="agent-cancel-button"
+                type="button"
+                @click="sendAmendment"
+              >
+                追加要求并重规划
+              </button>
+            </div>
           </div>
         </div>
 
